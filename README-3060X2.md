@@ -308,6 +308,8 @@ cd /mnt2/basalt
 | `src/prefill/i8_gemm.cu` | `BASALT_CUDA_CC < 90`에서 `tokens > 8` 프리필 시 `__dp4a` `gemv_segmented` 8토큰 타일링 폴백 |
 | `src/models/qwen4exp/prefill/gemm.cu`, `projection.cpp` | `Q8_0 → prefill::q8` (TMA) 경로를 `#if BASALT_CUDA_CC >= 90`으로 가드 (`sm_86`은 기존 FP16 cuBLAS 유지) |
 | `src/models/qwen4exp/decode/verify/hc8.cpp`, `mtp/load.cpp`, `qfn_run.cpp`, `prompt_split.cpp` | `BASALT_CUDA_CC < 100`에서 v0.7.1 `hc_fp8`를 로드 시 8비트 `hc8_adopt`로 변환해 기존 `hc8_gr.cu` / `hc_bf16` 경로 사용 |
+| `src/kernels/cuda/expert_tile.cuh`, `src/kernels/cuda/moe_tile.cu` | `sm_86`에서 NVFP4 디코드 시 TMA(`expert_tma.cuh`, `sm_90+`) 대신 `cp.async` 16-bit Tensor Core 타일(`layout_gate_up_by_pairs` / `layout_down_by_pairs`) 폴백 |
+| `src/models/deepseek41/kernels/attn_index.cu` | Blackwell 전용 MXFP4 `mma16864_mxfp4` / `pack_e2m1x8`에 `__CUDA_ARCH__ >= 1000` 가드 추가 |
 
 ### 새 업스트림 머지 후 필수 1줄 점검
 ```bash

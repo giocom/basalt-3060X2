@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <thread>
+#include <atomic>
 
 using namespace basalt::core;
 
@@ -22,9 +24,128 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     s.cvec = cvec;
     return s;
 }
+size_t g_locked = 0, g_unlocked = 0;
+size_t fake_lock(const void*, size_t bytes) { g_locked += bytes; return bytes; }
+void fake_unlock(const void*, size_t bytes) { g_unlocked += bytes; g_locked -= std::min(g_locked, bytes); }
+size_t half_lock(const void*, size_t bytes) { const size_t got = bytes / 2; g_locked += got; return got; }
+const HostRangeLock kFakeLock = {fake_lock, fake_unlock};
+const HostRangeLock kHalfLock = {half_lock, fake_unlock};
+/// An image whose K/V is `kv_bytes` per buffer, in two buffers: the bytes a restore copies back.
+SavedConversation kv_image(std::initializer_list<int32_t> ids, size_t kv_bytes) {
+    SavedConversation s = image(ids);
+    ConversationKv layer;
+    layer.k.resize(kv_bytes, 3);
+    layer.v.resize(kv_bytes, 5);
+    s.kv.push_back(std::move(layer));
+    return s;
+}
 }
 
 int run_conversation_cache_test() {
+    {
+        constexpr size_t tail = 8192, cap = 4 * tail;
+        ConversationCache cache(cap, 4);
+        auto reservation = cache.prefault_counter();
+        ConversationPrefault old(std::vector<size_t>{tail, tail, tail, tail}, reservation);
+        while (old.fill_one([](size_t) { return true; })) {}
+        old.close(&cache.segment_pool());
+        check(cache.prefault_bytes() == cap, "old ready tails fill the shared cap before a larger plan");
+        auto missing = cache.segment_pool().retain_for({cap});
+        check(missing == std::vector<size_t>{cap} && cache.prefault_bytes() == 0,
+              "growth releases unmatched small tails before calculating the replacement budget");
+        ConversationPrefault grown(missing, reservation);
+        check(cache.prefault_bytes() == cap && grown.fill_one([](size_t) { return true; }),
+              "a cap-full old reserve cannot starve the larger replacement allocation");
+        grown.close(&cache.segment_pool());
+        check(cache.segment_pool().reusable_bytes({cap}) == cap && cache.prefault_bytes() == cap,
+              "replacement publishes full ready credit within the shared cap");
+    }
+    {
+        constexpr size_t tail = 8192;
+        ConversationCache cache(2 * tail, 4);
+        auto reservation = cache.prefault_counter();
+        auto cancelled = std::make_shared<ConversationPrefault>(std::vector<size_t>{tail}, reservation);
+        cancelled->close();
+        ConversationPrefault ready(std::vector<size_t>{tail}, reservation);
+        check(ready.fill_one([](size_t) { return true; }), "room test prepares a ready allocation");
+        ready.close(&cache.segment_pool());
+        const size_t credit = cache.segment_pool().reusable_bytes({tail});
+        check(!cache.make_room(2 * tail), "incoming capture without ready credit counts all warm reservations");
+        check(!cache.make_room(2 * tail, 0, credit),
+              "ready credit cannot hide a cancelled producer's outstanding reservation");
+        cancelled.reset();
+        check(cache.prefault_bytes() == tail && cache.make_room(2 * tail, 0, credit),
+              "releasing the cancelled producer admits a capture with its actual reusable ready credit");
+        cache.segment_pool().clear(false);
+        check(cache.prefault_bytes() == 0, "room test clears ready accounting after capture preparation");
+    }
+    {
+        constexpr size_t tail = 256 * 1024, slack = 65536;
+        ConversationCache cache(8 * tail, 4);
+        auto reservation = cache.prefault_counter();
+        ConversationPrefault first(std::vector<size_t>{tail + slack, 16384}, reservation);
+        while (first.fill_one([](size_t) { return true; })) {}
+        first.close(&cache.segment_pool());
+        auto missing = cache.segment_pool().retain_for({tail + 4096, 16384, 131072});
+        check(missing == std::vector<size_t>{131072} && cache.segment_pool().bytes() == tail + slack + 16384,
+              "growth retains the compatible ready tail and plans only the missing allocation");
+        ConversationPrefault second(missing, reservation);
+        check(second.fill_one([](size_t) { return true; }), "growth prepares the missing tail");
+        second.close(&cache.segment_pool());
+        check(cache.segment_pool().bytes() == tail + slack + 16384 + 131072 &&
+              cache.segment_pool().reusable_bytes({tail + 4096, 16384, 131072}) == tail + 4096 + 16384 + 131072,
+              "supplemental close keeps both carried and newly completed allocations");
+        for (int park = 0; park < 3; ++park) {
+            ConversationBuffer a, b, c;
+            a.resize_for_overwrite(tail + 4096, &cache.segment_pool());
+            b.resize_for_overwrite(16384, &cache.segment_pool());
+            c.resize_for_overwrite(131072, &cache.segment_pool());
+            check(cache.segment_pool().bytes() == 0, "repeated park consumes its complete ready reserve");
+            auto refill = cache.segment_pool().retain_for({tail + 4096, 16384, 131072});
+            ConversationPrefault next(refill, reservation);
+            while (next.fill_one([](size_t) { return true; })) {}
+            next.close(&cache.segment_pool());
+            check(cache.segment_pool().reusable_bytes(refill) == tail + 4096 + 16384 + 131072,
+                  "the same-size next park replenishes ready credit after consumption");
+        }
+        cache.segment_pool().clear(false);
+        check(cache.prefault_bytes() == 0, "repeated ready transfers and replenishments release all reservations");
+    }
+    {
+        // Force cancellation while the worker is in admission, before it can touch
+        // memory. The old shared job must remain charged through a replacement.
+        constexpr size_t tail = 8192, cap = 4 * tail;
+        ConversationCache cache(cap, 4);
+        auto reservation = cache.prefault_counter();
+        auto old = std::make_shared<ConversationPrefault>(std::vector<size_t>{tail, tail}, reservation);
+        std::atomic<bool> entered{false}, resume{false}, published{true};
+        std::thread producer([job = old, &entered, &resume, &published] {
+            published.store(job->fill_one([&](size_t) {
+                entered.store(true);
+                entered.notify_one();
+                resume.wait(false);
+                return true;
+            }));
+        });
+        entered.wait(false);
+        old->close(&cache.segment_pool());
+        old.reset();
+        check(cache.prefault_bytes() == 2 * tail, "cancelled worker retains its entire outstanding reservation");
+        {
+            ConversationPrefault replacement(std::vector<size_t>{cap - cache.prefault_bytes()}, reservation);
+            check(cache.prefault_bytes() == cap && replacement.fill_one([](size_t) { return true; }),
+                  "concurrent replacement uses only the cap left by the cancelled worker");
+            replacement.close(&cache.segment_pool());
+            check(cache.prefault_bytes() == cap, "replacement ready transfer preserves the shared cap");
+        }
+        resume.store(true);
+        resume.notify_one();
+        producer.join();
+        check(!published.load() && cache.prefault_bytes() == 2 * tail,
+              "cancelled worker cannot publish into the replacement and releases its own reservation");
+        cache.segment_pool().clear(false);
+        check(cache.prefault_bytes() == 0, "concurrent cancellation leaves no outstanding RAM accounting");
+    }
     {
         constexpr size_t tail = 8192;
         ConversationCache cache(4 * tail, 4);
@@ -1101,6 +1222,54 @@ int run_conversation_cache_test() {
         check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
         std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
         check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
+    }
+    {   // a parked image's K/V is held against the OS paging it out, to the cap the serving layer set
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;   // the image's two K/V buffers
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put(kv_image({1, 2}, kv)) && cache.locked_bytes() == 0,
+              "without a range lock nothing is page-locked");
+        cache.set_lock(&kFakeLock, both);
+        check(cache.put(kv_image({3, 4}, kv)), "park an image with K/V");
+        check(cache.locked_bytes() == both && g_locked == both, "a parked image's K/V is page-locked");
+        check(cache.put(kv_image({5, 6}, kv)), "park a second image");
+        check(cache.locked_bytes() == both && g_locked == both,
+              "the cap leaves a second image pageable instead of refusing to park it, and stops the asking");
+        SavedConversation pageable = cache.take(2);      // the image parked after the cap was reached
+        check(cache.locked_bytes() == both && g_unlocked == 0 && pageable.kv[0].k.size() == kv,
+              "an image that was never locked is restored whole and without an unlock");
+        SavedConversation unlocked = cache.take(0);      // the one parked before there was a lock at all
+        check(cache.locked_bytes() == both && g_unlocked == 0 && unlocked.kv[0].v.size() == kv,
+              "a pre-lock image leaves without an unlock too");
+        SavedConversation locked = cache.take(0);        // what is left is the locked one
+        check(cache.locked_bytes() == 0 && g_unlocked == both && locked.kv[0].k.size() == kv,
+              "restoring the locked image hands its lock back and keeps its bytes");
+        cache.set_lock(&kHalfLock, 1 << 20);
+        check(cache.put(kv_image({7, 8}, kv)), "park with a lock that gives half");
+        check(cache.locked_bytes() == both / 2, "a lock the OS gives only half of counts as that half");
+        g_unlocked = 0;
+        cache.clear();
+        check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
+              "clearing the tier hands back every lock it held");
+    }
+    {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        size_t cap = both;                                  // what the machine will spare for the tier
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kFakeLock, [&cap] { return cap; });
+        check(cache.put(kv_image({1, 2}, kv)) && cache.locked_bytes() == both,
+              "the first park locks to the ceiling as read then");
+        cap = 0;                                            // the machine stops sparing anything
+        check(cache.put(kv_image({3, 4}, kv)) && cache.locked_bytes() == both,
+              "a park while nothing is to spare is parked pageable, not refused");
+        cap = 2 * both;                                     // ... and gives it back
+        check(cache.put(kv_image({5, 6}, kv)) && cache.locked_bytes() == 2 * both,
+              "a raised ceiling locks the next park too, not the stale reading the first park saw");
+        g_unlocked = 0;
+        cache.clear();
+        check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
+              "clearing the tier hands back what both locked images hold");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;

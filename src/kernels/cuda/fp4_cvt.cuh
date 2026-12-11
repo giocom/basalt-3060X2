@@ -1,7 +1,11 @@
 #pragma once
-// src/kernels/cuda/fp4_cvt.cuh - the E2M1 / E4M3 -> FP16 conversions, shared by the tile experts (expert_tile.cuh) and
-// the v3 prompt attention (qsa_prompt_attn.cu). Software fallbacks for < sm_89 / < sm_100 (Ampere sm_86).
+
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <cstdint>
+// src/kernels/cuda/fp4_cvt.cuh - the E2M1 / E4M3 -> FP16 conversions, shared by the tile experts (expert_tile.cuh) and
+// the v3 prompt attention (qsa_prompt_attn.cu) and the decode verify attention (qsa_dec_attn.cu).
+// Software fallbacks for < sm_89 / < sm_100 (Ampere sm_86).
 
 namespace basalt::kernels {
 
@@ -34,6 +38,13 @@ __device__ __forceinline__ void e4m3x4_f16x2(uint32_t w, uint32_t& lo, uint32_t&
     lo = (uint32_t) h0.x | ((uint32_t) h0.y << 16);
     hi = (uint32_t) h1.x | ((uint32_t) h1.y << 16);
 #endif
+}
+
+// The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair
+// {s_2b, s_2b + 1}. E4M3 -> FP16 is exact, subnormals included.
+__device__ __forceinline__ __half2 nv4_scale_pair(uint32_t db) {
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) db, __NV_E4M3);
+    return *reinterpret_cast<const __half2*>(&hr);   // the codes convert to their true E2M1 values: the scale stays raw
 }
 
 }  // namespace basalt::kernels
