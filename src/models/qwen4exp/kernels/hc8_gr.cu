@@ -244,6 +244,13 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p,
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
+    if (n_tok > MT) {
+        for (int t0 = 0; t0 < n_tok; t0 += MT) {
+            const int chunk = (n_tok - t0) < MT ? (n_tok - t0) : MT;
+            if (!hc8_gr_read_multi(a + t0, chunk, n_embd, hc, stream)) return false;
+        }
+        return true;
+    }
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
     const bool inj = a[0].w_inject != nullptr;
