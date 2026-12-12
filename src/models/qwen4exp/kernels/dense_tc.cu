@@ -63,7 +63,7 @@ __host__ __device__ constexpr int one_row_stride(int row_bytes) {
 __device__ __align__(4) int8_t dtc_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                                 1,    13,   25,  38,  53,  69,  89,  113};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
@@ -375,7 +375,7 @@ __device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, s
     else return v;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned: the ring, the warp sums and, for
 // IQ3_S, the codebook
 template<int TYPE, int S, int MT, int KS>
@@ -487,7 +487,7 @@ template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -1444,8 +1444,12 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
+#if BASALT_CUDA_CC >= 90
     if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
     if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+#else
+    (void) w;
+#endif
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -1453,9 +1457,12 @@ template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     static_assert(tile_smem_bytes<TYPE>(90 * 1024 / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
     const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
+#if BASALT_CUDA_CC >= 90
     if (l == DenseTcLayout::one) launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::tile) launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
-    else if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
+    else
+#endif
+    if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
     else launch_s<TYPE, 3, 1, 1>(w, x, y, n_in, n_out, ncols, s);
 }
 
@@ -1504,8 +1511,13 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
 bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
 bool wide_ok(int type, const void* w, const void* x, int n_in) {
+    #if BASALT_CUDA_CC < 90
+    (void) type; (void) w; (void) x; (void) n_in;
+    return false;
+#else
     return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) x & 3) == 0;
+#endif
 }
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -1523,7 +1535,7 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
 bool dense_tc_supported(int t, int n_in) noexcept {
-#if BASALT_CUDA_CC < 90
+#if BASALT_CUDA_CC < 80
     (void) t; (void) n_in;
     return false;
 #else
@@ -1533,7 +1545,7 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
-#if BASALT_CUDA_CC < 90
+#if BASALT_CUDA_CC < 80
     (void) t; (void) n_in; (void) n_out; (void) w;
     return false;
 #else
@@ -1590,6 +1602,7 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+#if BASALT_CUDA_CC >= 90
     // int8-row weights: every window width in dense_sk's tiles, so a row's bits do not depend on the window it is in
     if (type == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
@@ -1602,6 +1615,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
             return;
         }
     }
+#endif
     if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();

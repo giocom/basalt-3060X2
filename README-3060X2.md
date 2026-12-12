@@ -302,8 +302,8 @@ cd /mnt2/basalt
 ### 유지 중인 `sm_86` 호환 가드 목록
 | 파일 | 가드 내용 |
 | --- | --- |
-| `src/kernels/cuda/fp4_cvt.cuh` | `sm_86` 소프트웨어 E2M1/E4M3 변환 폴백 (`< sm_100` / `< sm_89`) |
-| `src/models/qwen4exp/kernels/dense_tc.cu` | `dense_tc_supported()`에 `BASALT_CUDA_CC < 90` → `false` |
+| `src/kernels/cuda/fp4_cvt.cuh`, `src/kernels/cuda/expert_tile.cuh` | `sm_86` 레지스터 전용 `PRMT` LUT (`e2m1x8_f16x2`) + 분기 없는 E4M3/UE4M3 변환 (`STACK: 16~32 → 0`, 레지스터 12~17개 절감) |
+| `src/models/qwen4exp/kernels/dense_tc.cu` | `sm_86`에서 순수 `cp.async` + INT8 Tensor Core(`mma.m16n8k32`, `split1`/`split2`) 경로 활성화 (`one`/`tile`/`pair`/`wide`/`dense_sk` 등 `sm_90+` 전용 경로만 가드) |
 | `src/models/qwen4exp/kernels/hc_fused.cu` | `dev_info()`에 `major >= 9` (TMA) 조건 추가 |
 | `src/prefill/i8_gemm.cu` | `BASALT_CUDA_CC < 90`에서 `tokens > 8` 프리필 시 `__dp4a` `gemv_segmented` 8토큰 타일링 폴백 |
 | `src/models/qwen4exp/prefill/gemm.cu`, `projection.cpp` | `Q8_0 → prefill::q8` (TMA) 경로를 `#if BASALT_CUDA_CC >= 90`으로 가드 (`sm_86`은 기존 FP16 cuBLAS 유지) |

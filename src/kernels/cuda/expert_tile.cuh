@@ -100,10 +100,12 @@ __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
 #else
-    const uint32_t v = x & 0x7fu;
-    if (v == 127u) return 0u;
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) v, __NV_E4M3);
-    return (uint32_t) h.x | ((uint32_t) h.x << 16);
+    // Branchless UE4M3 -> f16x2 for sm_86 (bit 7 ignored, 0x7F -> 0).
+    const uint32_t v = x & 0x7Fu;
+    const uint32_t norm = (v << 7) + 0x2000u;
+    const uint32_t sub = (__byte_perm(0x1E1C1800u, 0x23222120u, v & 7u) & 0xFFu) << 8;
+    const uint32_t h = (v == 0x7Fu) ? 0u : ((v < 8u) ? sub : norm);
+    return h | (h << 16);
 #endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
