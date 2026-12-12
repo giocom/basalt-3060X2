@@ -13,6 +13,7 @@
 | **RAM** | 125 GiB |
 | **CUDA / Driver** | CUDA 13.0.88 / Driver 615.71.09 |
 | **OS / Container** | Ubuntu + Docker (`nvidia-container-toolkit`, `CUDA 13.0.3` 베이스 이미지) |
+| **업스트림 베이스 버전** | [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.7.3`** (`v0.7.3-12-g56240e428`, 머지 커밋 `bee86e185`) |
 
 ---
 
@@ -317,3 +318,42 @@ cd /mnt2/basalt
 git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >= (900|1000|1200)|cuTensorMapEncodeTiled"
 ```
 위 검색에 새 커널이 잡히면 호출부에 `BASALT_CUDA_CC >= 90` (또는 `>= 100`) 폴백 가드를 추가한 뒤 반드시 실제 추론 테스트로 `!!!!!!` 여부를 확인하세요.
+
+---
+
+## 최신 업데이트 & `sm_86` 성능 최적화 벤치마크 (`v0.7.3`, 2026-12-12)
+
+- **업스트림 기준 버전**: [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.7.3`** (`v0.7.3-12-g56240e428`, 머지 `bee86e185`)
+- **최적화 커밋**: `e41e27812` (`perf(sm_86): PRMT register LUT for NVFP4/UE4M3 and enable dense_tc INT8 Tensor Core`)
+
+### 1. 적용한 `sm_86` 커널 최적화
+1. **NVFP4 / E4M3 디양자화 `PRMT` 레지스터 LUT & 분기 제거 (`src/kernels/cuda/fp4_cvt.cuh`, `src/kernels/cuda/expert_tile.cuh`)**
+   - 기존 `sm_86` 폴백의 `constexpr uint16_t kMag[8]` 배열이 로컬 스택 메모리로 스필되어(`STACK: 16~32`, `ld.local.u16` 8회/워드) L1 대역폭과 레지스터를 낭비하던 문제 해결.
+   - E2M1 8개 크기의 FP16 상위 바이트(`0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46`)를 32비트 레지스터 2개에 담아 `__byte_perm` (`PRMT`)으로 직접 변환하고, `ue4m3_f16x2` / `e4m3x4_f16x2`의 `__nv_cvt_fp8_to_halfraw` 분기(`bra` 6회)를 분기 없는 비트 연산으로 교체.
+   - **컴파일 결과**: `moe_tile.cu.o` 전 NVFP4 커널 **`STACK: 16~32 → 0`**, 레지스터 **12~17개 절감** (`REG 93~117 → 79~105`), 65,536 전 조합 비트 100% 일치.
+2. **Dense 프로젝션 INT8 Tensor Core 활성화 (`src/models/qwen4exp/kernels/dense_tc.cu`)**
+   - 기존에는 `#if BASALT_CUDA_CC < 90`으로 전체가 꺼져 모든 `Q6_K`/`Q8_0` Dense 프로젝션이 스칼라 `native_mmvq`로 폴백되던 상태.
+   - TMA(`cp.async.bulk`/`mbarrier`)를 쓰지 않는 순수 `sm_80+` 커널(`split1`/`split2`: `cp.async` + `mma.sync.aligned.m16n8k32.s32.s8.s8.s32`, RTX 3060 기준 102 TOPS)만 `sm_86`에서 활성화하고, `sm_90+` 전용 경로(`one`/`tile`/`pair`/`wide`/`dense_sk`)는 가드 유지.
+   - **결과**: `fallback: dense_tc projection on native_mmvq` 경고 100% 해소, `REG: 64~80`, `STACK: 0`.
+3. **검토 후 미채택 (원복)한 실험**
+   - Peer 모드에서 CUDA0(Main GPU)의 NVFP4 전문가도 `expert_tile.cuh`로 전환 테스트했으나, 이미 CUDA0(`dec_moe_vram`)가 CUDA1(Peer)보다 먼저 끝나 대기하는 구조라 GPU 시간 차이가 `-0.04 ms`(오차 범위)에 그쳐 원복.
+   - Prefill 경로는 이미 `mmq_nvfp4`가 INT8 Tensor Core(`m16n8k16.s32.s8.s8.s32`, 102 TOPS)로 동작 중이므로 FP16→FP32 HMMA(25.6 TFLOPS) 방식은 미적용.
+
+### 2. 모델별 실측 벤치마크 비교
+- **네이티브 CLI 조건**: 동시요청 1, 512토큰 고정 프롬프트, `--gpu all --gpu-mode peer --ple-io direct --drafter mtp --spec 4 --max-new 128` (전 모델 생성 토큰 일치 및 한국어 출력 정상 검증 완료)
+
+| 모델 / 옵션 | 지표 | 원본 (`v0.7.3` 기본) | 1차 (`PRMT`+`UE4M3`) | **2차 (+ `dense_tc` INT8 TC)** | 총 변화 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B-NVFP4-V1**<br>(`--kv int8`, 기본) | **GPU 시간 (`wait for rings`)** | 19.83 ms | 17.92 ms (-9.6%) | **15.93 ms** | **-19.7% (-3.90 ms)** |
+| | **Decode (`tg128`)** | 90.36 tok/s | 96.22 tok/s (+6.5%) | **101.55 tok/s** (피크 101.95) | **+12.4% (+11.2 tok/s)** |
+| | **Prefill (`pp511`)** | 844.36 tok/s | 845.18 tok/s | **870.08 tok/s** | +3.0% |
+| **Qwen4-35B-A3B-NVFP4-V1**<br>(`--kv nvfp4`) | **GPU 시간 (`wait for rings`)** | 18.28 ms | 16.28 ms (-10.9%) | **14.49 ms** | **-20.7% (-3.79 ms)** |
+| **Qwen3.8-FN-NVFP4-DQ8**<br>(`--kv int8`) | **Decode (`tg128`)** | 30.53 tok/s | 31.52 tok/s (+3.2%) | **31.96 tok/s** (피크 32.21) | **+4.7% (+1.4 tok/s)** |
+| | **Prefill (`pp511`)** | 307.32 tok/s | 315.91 tok/s | **320.88 tok/s** | +4.4% |
+
+- **Docker 라이브 API 검증 (`Qwen4-35B-A3B-UD-Q8_K_XL`, `--kv int8`, `ctx=524288`, `ple-io=ram`)**:
+  - 첫 cold 요청 Decode: `54.6 tok/s` (`v0.7.3` 기본) → **`59.0 tok/s` (중간 `live` 피크 `85.2 tok/s`, +8.1%)**
+
+### 3. KV 캐시 선택 요약 (`--kv int8` vs `--kv nvfp4`)
+- **`--kv int8` (품질 우선 · 기본 권장)**: FP16 대비 KLD `+0.001` 수준으로 사실상 무손실. 짧은~중간 컨텍스트에서 권장.
+- **`--kv nvfp4` (성능 · 장문 VRAM 여유 우선)**: FWHT-256 Hadamard 회전 적용 4비트 KV. 토큰당 KV 용량 **-41%** (`11.8 → 7.0 KB/토큰`), `int8` 대비 Top-1 `-0.23%p` / KLD `+0.006`. 긴 컨텍스트(32K~256K+)나 VRAM이 빡빡한 모델(`Qwen3.8-FN`, `Qwen4-Q8`)에서 GPU 상주 전문가 비중을 유지하는 데 유리.
