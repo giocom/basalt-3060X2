@@ -101,10 +101,16 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         tc.n = g_.n_layers;
         for (int l = 0; l < g_.n_layers; ++l) {
             tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), m_.rank_geo().n_kv, g_.hd);
         }
         tc.w0 = r.pos;
         tree_compact(tc, stream_);
+        if (m_.tp()) {
+            TreeCompact tc1 = tc;
+            for (int l = 0; l < g_.n_layers; ++l) tc1.c[l] = tp_caches_[(size_t) l];
+            const core::OnDevice on(m_.device_of(1));
+            tree_compact(tc1, sh_->tp->stream);
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
@@ -152,6 +158,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    else if (m_.tp()) ok = tp_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, false, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;

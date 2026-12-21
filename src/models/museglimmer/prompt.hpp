@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,7 +30,7 @@ struct Mat;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const MuseGlimmerModel& m, std::string& err);
+    bool init(const MuseGlimmerModel& m, std::string& err, int tp_rank = -1);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch when `has_stq`).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
@@ -66,11 +67,27 @@ public:
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
+    /// [TP=2] Embed tokens or picture rows into x_rows() and stage positions into pos_rows() (returns pos_rows()).
+    const int32_t* embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    const int32_t* embed_rows(const float* rows_in, int rows, int64_t pos0, cudaStream_t st);
+    /// [TP=2] Run all layers on `rank` (0 or 1), calling `allreduce(rank, buf, rows, E, st, use_att_send, produce, overlap_ag)`.
+    void forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
+                    const std::function<void(int, float*, int, int, cudaStream_t, bool,
+                                             const std::function<void(int, int)>&,
+                                             const std::function<void(int, int)>&)>& allreduce);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
+    int32_t* pos_rows() const;
     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
     float* qg_rows() const { return qg_; }     ///< dead scratch outside forward(), >= [kChunk][E] fp32
+    float* att_rows() const { return att_; }   ///< [TP=2] dead during FFN & next QKV
+    float* attn_pool_f32() const { return qp_; }  ///< [TP=2] contiguous qp_+qg_+att_, dead during O/Down all-reduce
+    size_t attn_pool_bytes() const { return attn_pool_bytes_; }
+    size_t qp_bytes() const { return qp_bytes_; }
+    size_t qg_bytes() const { return qg_bytes_; }
+    size_t att_bytes() const { return att_bytes_; }
+    int model_embd() const;
     float* dacc_base() const { return dacc_base_; }
     void set_dacc(float* p) { dacc_ = p; }
     uint8_t* draft_pool_base() const { return reinterpret_cast<uint8_t*>(wb_); }
@@ -84,6 +101,7 @@ private:
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
+    int tp_rank_ = -1;
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
@@ -105,6 +123,8 @@ private:
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     cudaEvent_t cpos_staged_ = nullptr;                         // draft_commit's cpos_h_ copy done
     void* blas_ws_ = nullptr;
+    size_t attn_pool_bytes_ = 0;                                // contiguous qp_ + qg_ + att_ bytes
+    size_t qp_bytes_ = 0, qg_bytes_ = 0, att_bytes_ = 0, a4_pool_bytes_ = 0;
     size_t draft_pool_bytes_ = 0;                               // bytes carved for draft buffers [wb_ .. end]
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]

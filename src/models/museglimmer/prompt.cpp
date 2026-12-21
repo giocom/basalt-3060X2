@@ -3,6 +3,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -47,10 +48,20 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     const size_t qp_at = (c.at + 255) & ~(size_t) 255;
     qp_ = c.take<float>(C * qd);
     const size_t qp_bytes = c.at - qp_at;
+    const size_t qg_at = (c.at + 255) & ~(size_t) 255;
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
+    const size_t qg_bytes = c.at - qg_at;
+    const size_t att_at = (c.at + 255) & ~(size_t) 255;
     att_ = c.take<float>(C * qd);
+    const size_t att_bytes = c.at - att_at;
     const size_t attn_pool_bytes = c.at - qp_at;
+    attn_pool_bytes_ = attn_pool_bytes;
+    qp_bytes_ = qp_bytes;
+    qg_bytes_ = qg_bytes;
+    att_bytes_ = att_bytes;
+    const size_t a4_at = (c.at + 255) & ~(size_t) 255;
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+    a4_pool_bytes_ = c.at - a4_at;
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     if (has_stq) {
         const int64_t max_e = (int64_t) std::max(E, qd);
@@ -109,9 +120,10 @@ PromptPath::~PromptPath() {
     if (base_) cudaFree(base_);
 }
 
-bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+bool PromptPath::init(const MuseGlimmerModel& m, std::string& err, int tp_rank) {
     m_ = &m;
-    const bool use_draft = m.has_drafter();
+    tp_rank_ = tp_rank;
+    const bool use_draft = m.has_drafter() && tp_rank != 1;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
@@ -165,10 +177,11 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
-    const bool use_draft = m_->has_drafter();
+    const bool use_draft = m_->has_drafter() && tp_rank_ != 1;
     const bool has_stq = m_->pack().has_stq;
+    const Geometry& g = m_->rank_geo();
     Carve c;
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, g, use_draft, has_stq);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -176,7 +189,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, g, use_draft, has_stq);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -210,9 +223,36 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    museglimmer::embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+}
+
+int32_t* PromptPath::pos_rows() const { return io_ + kChunk; }
+int PromptPath::model_embd() const { return m_ ? m_->geo().n_embd : 0; }
+
+const int32_t* PromptPath::embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = tokens[i];
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    const Mat& em = m.embedding();
+    museglimmer::embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    return io_ + kChunk;
+}
+
+const int32_t* PromptPath::embed_rows(const float* rows_in, int rows, int64_t pos0, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(rows, pos0, st);
+    cudaMemcpyAsync(x_, rows_in, (size_t) rows * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);   // rows_in may be pageable
+    return pos;
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -288,12 +328,210 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+        const bool steer = m.cvec().covers(l);
+        if (next_stq && !steer) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
+        if (steer) {
+            m.cvec().apply(x_, l, rows, E, st);
+            if (next_stq) bk::rms_norm_rows(x_, m.layer(l + 1).attn_norm, tmp_, rows, E, g.rms_eps, st);
+        }
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
+}
+
+void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                            cudaStream_t st,
+                            const std::function<void(int, float*, int, int, cudaStream_t, bool,
+                                                     const std::function<void(int, int)>&,
+                                                     const std::function<void(int, int)>&)>& allreduce) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& rg = m.rank_geo();
+    const int E = rg.n_embd;
+    const int64_t qd = (int64_t) rg.n_head * rg.hd, kd = (int64_t) rg.n_kv * rg.hd, QG = 2 * qd + 2 * kd, F = rg.n_ff;
+    bk::PdlScope pdl(false, true);
+
+    // [sm_86 TP=2 fast path]: direct INT8 activations (zero NVFP4 round-trips), 1x weight dequant (Sm86BlasCtx cache),
+    // BF16 Reduce-Scatter + BF16 All-Gather fully overlapped with gate Half B & next.qgkv Half B!
+    const int r_mid = (rows / 2) & ~3;
+    const int offA = (rank == 0) ? r_mid : 0;
+    const int rowsA = (rank == 0) ? (rows - r_mid) : r_mid;
+    const int offB = (rank == 0) ? 0 : r_mid;
+    const int rowsB = (rank == 0) ? r_mid : (rows - r_mid);
+    const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    const bool use_fast_i8 =
+        fp4d::sm86_i8_active() && m.tp_link() == TpLink::P2P &&
+        rows >= 512 && rowsA >= 128 && rowsB >= 128 &&
+        E <= 8192 && qd <= 8192 &&
+        a4_pool_bytes_ >= (size_t) ((rows + 3) & ~3) * (size_t) std::max<int64_t>(E, qd) &&
+        qp_bytes_ >= half_bf16 && att_bytes_ >= half_bf16 &&
+        qg_bytes_ >= (size_t) ((rows + 3) & ~3) * (size_t) F &&
+        (size_t) std::max(rowsA, rowsB) * (size_t) F <= (size_t) kChunk * (size_t) E;
+
+    if (use_fast_i8) {
+        int8_t* const i8_in = reinterpret_cast<int8_t*>(a4_);
+        float* const i8_in_sc = gs_;
+        int8_t* const i8_down = reinterpret_cast<int8_t*>(qg_);   // alive only during up -> down (dead before next QKV)
+        float* const i8_down_sc = gsd_;
+
+        // Layer 0 QKV (computed once before loop; subsequent layers' QKV Half B overlaps previous FFN_down All-Gather!)
+        {
+            const LayerWeights& w0 = m.layer(0, rank);
+            fp4d::rms_norm_quantize_i8(x_, w0.attn_norm, rg.rms_eps, rows, E, i8_in, i8_in_sc, st);
+            if (!fp4d::product_i8_act(w0.qgkv.w, w0.qgkv.scale, QG, E, i8_in, i8_in_sc, rows, qg_, QG, st)) {
+                fp4d::rms_norm_quantize(x_, w0.attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
+                fp4d::product(w0.qgkv.w, w0.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+            }
+        }
+
+        for (int l = 0; l < rg.n_layers; ++l) {
+            const LayerWeights& w = m.layer(l, rank);
+            const LayerShape& s = w.sh;
+            Prep p;
+            p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+            p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+            p.kv_type = m.layer_kv_type(l);
+            p.q_out = qp_;
+            p.kv.c[0] = caches[(size_t) l];
+            attn_prep(p, rows, st);
+            AttnPrompt a;
+            a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+            a.kv = caches[(size_t) l];
+            a.out = att_;
+            attn_prompt(a, rows, st);
+
+            // Direct FP32 -> INT8 for O_proj (zero NVFP4 round-trip)
+            fp4d::quantize_i8(att_, rows, qd, i8_in, i8_in_sc, st);
+
+            // O_proj pipelined AR: RS(BF16) hidden behind O_proj Half B; AG(BF16) hidden behind add_norm+gate Half B!
+            allreduce(
+                rank, tmp_, rows, E, st, /*use_att_send=*/false,
+                [&](int r0, int nr) {
+                    if (!fp4d::product_i8_act(w.o.w, w.o.scale, E, qd, i8_in + (size_t) r0 * qd, i8_in_sc + r0,
+                                              nr, tmp_ + (size_t) r0 * E, E, st)) {
+                        throw std::runtime_error("museglimmer prompt: sm86 i8 O_proj failed");
+                    }
+                },
+                [&](int ob, int nb) {
+                    add_norm(x_ + (size_t) ob * E, tmp_ + (size_t) ob * E, w.post_attn, rg.post_eps, nb, E, st);
+                    fp4d::rms_norm_quantize_i8(x_ + (size_t) ob * E, w.ffn_norm, rg.rms_eps, nb, E,
+                                               i8_in + (size_t) ob * E, i8_in_sc + ob, st, w.in_gate_up);
+                    // silu(gate_B) -> mlp_ (52 MiB, dead until FFN_down); caches dequantized w.gate for Half A!
+                    if (!fp4d::product_i8_act_silu(w.gate.w, w.gate.scale, F, E, i8_in + (size_t) ob * E, i8_in_sc + ob,
+                                                   nb, mlp_, F, st)) {
+                        throw std::runtime_error("museglimmer prompt: sm86 i8 gate Half B failed");
+                    }
+                });
+
+            // Half A post-attn + gate (hits cached w.gate in Sm86BlasCtx -> zero re-dequant!); silu(gate_A) -> tmp_
+            add_norm(x_ + (size_t) offA * E, tmp_ + (size_t) offA * E, w.post_attn, rg.post_eps, rowsA, E, st);
+            fp4d::rms_norm_quantize_i8(x_ + (size_t) offA * E, w.ffn_norm, rg.rms_eps, rowsA, E,
+                                       i8_in + (size_t) offA * E, i8_in_sc + offA, st, w.in_gate_up);
+            if (!fp4d::product_i8_act_silu(w.gate.w, w.gate.scale, F, E, i8_in + (size_t) offA * E, i8_in_sc + offA,
+                                           rowsA, tmp_, F, st)) {
+                throw std::runtime_error("museglimmer prompt: sm86 i8 gate Half A failed");
+            }
+
+            // FFN up * silu(gate) -> direct INT8 in qg_ (19.5 MiB <= 68 MiB); w.up dequantized once, cached for Half A!
+            if (!fp4d::product_i8_act_mul_q_i8(w.up.w, w.up.scale, F, E, i8_in + (size_t) offB * E, i8_in_sc + offB,
+                                               mlp_, F, rowsB, i8_down + (size_t) offB * F, i8_down_sc + offB, st, w.in_down) ||
+                !fp4d::product_i8_act_mul_q_i8(w.up.w, w.up.scale, F, E, i8_in + (size_t) offA * E, i8_in_sc + offA,
+                                               tmp_, F, rowsA, i8_down + (size_t) offA * F, i8_down_sc + offA, st, w.in_down)) {
+                throw std::runtime_error("museglimmer prompt: sm86 i8 up*silu failed");
+            }
+
+            // FFN_down pipelined AR: RS(BF16) hidden behind down Half B; AG(BF16) hidden behind ffn_end+next.qgkv Half B!
+            allreduce(
+                rank, mlp_, rows, E, st, /*use_att_send=*/true,
+                [&](int r0, int nr) {
+                    if (!fp4d::product_i8_act(w.down.w, w.down.scale, E, F, i8_down + (size_t) r0 * F, i8_down_sc + r0,
+                                              nr, mlp_ + (size_t) r0 * E, E, st)) {
+                        throw std::runtime_error("museglimmer prompt: sm86 i8 FFN_down failed");
+                    }
+                },
+                [&](int ob, int nb) {
+                    FfnEnd fe;
+                    fe.x = x_ + (size_t) ob * E, fe.mlp = mlp_ + (size_t) ob * E;
+                    fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                    ffn_end(fe, nb, E, st);
+                    if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) ob * E, l, nb, E, st);
+                    if (l + 1 < rg.n_layers) {
+                        const LayerWeights& wn = m.layer(l + 1, rank);
+                        fp4d::rms_norm_quantize_i8(x_ + (size_t) ob * E, wn.attn_norm, rg.rms_eps, nb, E,
+                                                   i8_in + (size_t) ob * E, i8_in_sc + ob, st);
+                        // qg_[ob] is safe: i8_down finished before AG, and bf16_send_ffn lives in att_!
+                        if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) ob * E, i8_in_sc + ob,
+                                                  nb, qg_ + (size_t) ob * QG, QG, st)) {
+                            throw std::runtime_error("museglimmer prompt: sm86 i8 next.qgkv Half B failed");
+                        }
+                    }
+                });
+
+            // Half A ffn_end + next.qgkv (hits cached wn.qgkv in Sm86BlasCtx -> zero re-dequant!)
+            {
+                FfnEnd fe;
+                fe.x = x_ + (size_t) offA * E, fe.mlp = mlp_ + (size_t) offA * E;
+                fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                ffn_end(fe, rowsA, E, st);
+                if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) offA * E, l, rowsA, E, st);
+            }
+            if (l + 1 < rg.n_layers) {
+                const LayerWeights& wn = m.layer(l + 1, rank);
+                fp4d::rms_norm_quantize_i8(x_ + (size_t) offA * E, wn.attn_norm, rg.rms_eps, rowsA, E,
+                                           i8_in + (size_t) offA * E, i8_in_sc + offA, st);
+                if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) offA * E, i8_in_sc + offA,
+                                          rowsA, qg_ + (size_t) offA * QG, QG, st)) {
+                    throw std::runtime_error("museglimmer prompt: sm86 i8 next.qgkv Half A failed");
+                }
+            }
+            if (rank == 0) {
+                for (int j = 0; j < kTaps; ++j)
+                    if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+            }
+        }
+        return;
+    }
+
+    // Generic / fallback path (FP16 override, non-P2P, or small chunks rows < 512)
+    fp4d::rms_norm_quantize(x_, m.layer(0, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
+    for (int l = 0; l < rg.n_layers; ++l) {
+        const LayerWeights& w = m.layer(l, rank);
+        const LayerShape& s = w.sh;
+        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+        p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+        a.kv = caches[(size_t) l];
+        a.out = att_;
+        attn_prompt(a, rows, st);
+        allreduce(rank, tmp_, rows, E, st, false, [&](int r0, int nr) {
+            fp4d::quantize(att_ + (size_t) r0 * qd, nr, qd, qd, a4_, gs_, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, nr, tmp_ + (size_t) r0 * E, E, false, st);
+        }, nullptr);
+        add_norm(x_, tmp_, w.post_attn, rg.post_eps, rows, E, st);
+        allreduce(rank, mlp_, rows, E, st, true, [&](int r0, int nr) {
+            fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, rg.rms_eps, nr, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, nr, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, nr, mlp_ + (size_t) r0 * E, E, false, st);
+        }, nullptr);
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+        ffn_end(fe, rows, E, st);
+        if (m.cvec().covers(l)) m.cvec().apply(x_, l, rows, E, st);
+        if (l + 1 < rg.n_layers)
+            fp4d::rms_norm_quantize(x_, m.layer(l + 1, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
+        if (rank == 0) {
+            for (int j = 0; j < kTaps; ++j)
+                if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        }
     }
 }
 

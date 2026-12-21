@@ -42,6 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (m_.tp()) return tp_window(rows, head, keys, logits_, key, tree, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -198,12 +199,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        const bool steer = m_.cvec().covers(l);
+        if (steer) {
+            ffn_end(fe, rows, E, st);
+            m_.cvec().apply(x.x, l, rows, E, st);
+            if (l + 1 < g_.n_layers) {
+                wg::norm_pack(x.x, m_.layer(l + 1).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+            } else {
+                wg::norm_pack(x.x, m_.output_norm(), g_.rms_eps, E, rows, x.act, x.xn, st);
+            }
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

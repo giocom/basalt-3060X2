@@ -1,6 +1,8 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/on_device.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/vision/video.hpp"
 
 namespace basalt::models::museglimmer {
@@ -84,6 +86,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                else if (m_.tp()) tp_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
@@ -129,28 +132,48 @@ model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
+    if (m_.tp() && !tp_sync()) return {model::Status::Error, "museglimmer: the TP peer stream failed"};
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
+    const int vdev = enc.device();
+    const bool is_tp_rank1 = m_.tp() && sh->tp && vdev == m_.device_of(1);
+    PromptPath* target_prompt = is_tp_rank1 ? &sh->tp->sh->prompt : &sh->prompt;
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
-                        sh->prompt.park();
+    auto parked = std::make_shared<bool>(false);
+    enc.set_lender({[target_prompt, vdev, spare, parked](uint64_t want, std::string& e) {
+                        const core::OnDevice on(vdev);
                         size_t free_b = 0, total_b = 0;
                         cudaMemGetInfo(&free_b, &total_b);
                         if (free_b >= want + spare) return true;
+                        // Release lazy prefill scratch (e.g. sm_86 cuBLAS buffer ~160 MiB) before parking PromptPath
+                        basalt::prefill::fp4_dense::release_scratch();
+                        cudaMemGetInfo(&free_b, &total_b);
+                        if (free_b >= want + spare) return true;
+                        target_prompt->park();
+                        *parked = true;
+                        cudaMemGetInfo(&free_b, &total_b);
+                        if (free_b >= want + spare) return true;
                         std::string ue;
-                        if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
-                        e = "no device memory for the image encoder (" + std::to_string((unsigned long long) (want >> 20)) +
-                            " MiB beside the card's " + std::to_string((unsigned long long) (spare >> 20)) + " MiB spare; " +
+                        if (!target_prompt->unpark(ue))
+                            basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
+                        *parked = false;
+                        e = "no device memory for the image encoder on CUDA" + std::to_string(vdev) + " (" +
+                            std::to_string((unsigned long long) (want >> 20)) + " MiB beside the card's " +
+                            std::to_string((unsigned long long) (spare >> 20)) + " MiB spare; " +
                             std::to_string((unsigned long long) (free_b >> 20)) + " MiB free with the prompt path's buffers lent)";
                         return false;
                     },
-                    [sh] {
+                    [sh, target_prompt, vdev, is_tp_rank1, parked] {
+                        if (!*parked) return;
+                        const core::OnDevice on(vdev);
                         std::string e;
-                        if (!sh->prompt.unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
+                        if (!target_prompt->unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
                             basalt::log::error("basalt museglimmer",
                                                "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
                             std::abort();
                         }
+                        *parked = false;
+                        if (is_tp_rank1 && sh->tp) sh->tp->refresh_prompt_ptrs(sh->prompt, sh->tp->sh->prompt);
                     }});
     return {};
 }
@@ -209,6 +232,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.tp()) tp_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

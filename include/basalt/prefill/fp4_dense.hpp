@@ -74,4 +74,34 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
                             float* out_gs, void* stream);
 
+/// Releases any lazy per-device prefill scratch buffer held on the current CUDA device (re-allocated lazily on demand).
+void release_scratch();
+
+/// True when the sm_86 INT8 IMMA prefill fast path is active (not overridden by BASALT_SM86_PREFILL_FP16=1).
+bool sm86_i8_active();
+
+/// Direct FP32 -> symmetric per-row INT8 + FP32 scale (no intermediate NVFP4 round-trip on sm_86).
+void quantize_i8(const float* x, int64_t rows, int64_t cols, int8_t* out, float* out_sc, void* stream);
+
+/// Fused RMSNorm(FP32) -> symmetric per-row INT8 + FP32 scale.
+void rms_norm_quantize_i8(const float* x, const float* w, float eps, int64_t rows, int64_t cols,
+                          int8_t* out, float* out_sc, void* stream, const float* input_scale = nullptr);
+
+/// sm_86 INT8 IMMA GEMM using pre-quantized INT8 activations + per-device cached dequantized weight matrix.
+/// Returns false if unsupported (caller should fall back).
+bool product_i8_act(const void* w, const float* w_scale, int64_t rows, int64_t K,
+                    const int8_t* a_i8, const float* a_sc, int64_t tokens,
+                    float* dst, int64_t ld, void* stream);
+
+/// Same as product_i8_act, fused with SiLU epilogue: dst[t, r] = silu(y[t, r]).
+bool product_i8_act_silu(const void* w, const float* w_scale, int64_t rows, int64_t K,
+                         const int8_t* a_i8, const float* a_sc, int64_t tokens,
+                         float* dst_silu, int64_t ld, void* stream);
+
+/// Same as product_i8_act, fused with mul(silu_gate) -> symmetric per-row INT8 output (for FFN up -> down).
+bool product_i8_act_mul_q_i8(const void* w, const float* w_scale, int64_t rows, int64_t K,
+                             const int8_t* a_i8, const float* a_sc,
+                             const float* silu_gate, int64_t ld_gate, int64_t tokens,
+                             int8_t* out_i8, float* out_sc, void* stream, const float* input_scale = nullptr);
+
 }  // namespace basalt::prefill::fp4_dense

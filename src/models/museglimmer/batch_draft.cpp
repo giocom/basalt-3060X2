@@ -94,22 +94,55 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 rows = d.tmp;
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
-            const Mat& hm = m_.head();
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
-            wg::gemm(c, d.act, Rh, sh.ws, s);
-            // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
-            // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
-            // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
-            // logprobs read them in place, their first n_vocab of each row
-            wg::Call cs;
-            cs.fmt = wg::Format::Bf16;
-            cs.K = E;
-            cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
-            wg::gemm(cs, d.act, Rh, sh.ws, s);
+            const int64_t Vr = g_.vocab_rows();
+            if (m_.tp()) {
+                TpShared& tp = *sh.tp;
+                const int64_t Vr0 = m_.tp_vr0(), Vr1 = m_.tp_vr1();
+                const Mat& h0 = m_.head(0);
+                const Mat& h1 = m_.head(1);
+                const size_t act_bytes = (size_t) Rh * (size_t) E * 2;
+                if (tp.link == TpLink::P2P) {
+                    cudaMemcpyPeerAsync(tp.sh->act, tp.devs[1], d.act, tp.devs[0], act_bytes, s);
+                } else {
+                    cudaMemcpyAsync(tp.sh->act, d.act, act_bytes, cudaMemcpyDefault, s);
+                }
+                cudaEventRecord(tp.embed_done, s);
+                {
+                    const core::OnDevice on(tp.devs[1]);
+                    cudaStreamWaitEvent(tp.stream, tp.embed_done, 0);
+                    wg::Call c1;
+                    c1.fmt = wg::Format::Nvfp4;
+                    c1.K = E;
+                    c1.m[0] = {h1.w, h1.rows, h1.scale, tp.sh->hraw, Vr1};
+                    wg::gemm(c1, tp.sh->act, Rh, tp.sh->ws, tp.stream);
+                    tp_push_logits_f32(tp.sh->hraw, d.hraw + Vr0, Rh, (int) Vr1, (int) Vr, tp.sync[1], tp.stream);
+                }
+                wg::Call c0;
+                c0.fmt = wg::Format::Nvfp4;
+                c0.K = E;
+                c0.m[0] = {h0.w, h0.rows, h0.scale, d.hraw, Vr};
+                wg::gemm(c0, d.act, Rh, sh.ws, s);
+                wg::Call cs;
+                cs.fmt = wg::Format::Bf16;
+                cs.K = E;
+                cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
+                wg::gemm(cs, d.act, Rh, sh.ws, s);
+                tp_wait_logits(d.hraw + Vr0, Rh, (int) Vr1, (int) Vr, tp.sync[0], s);
+            } else {
+                const Mat& hm = m_.head();
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
+                wg::gemm(c, d.act, Rh, sh.ws, s);
+                wg::Call cs;
+                cs.fmt = wg::Format::Bf16;
+                cs.K = E;
+                cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
+                wg::gemm(cs, d.act, Rh, sh.ws, s);
+            }
         }
+        const int64_t Vr_ld = g_.vocab_rows();
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
@@ -118,7 +151,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
                 // path on the tree's stream (a batch window takes the path)
-                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, Vr_ld);
                 cudaEventRecord(ds.tree_go, s);
                 cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
@@ -131,8 +164,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaStreamWaitEvent(s, ds.tree_done, 0);
             } else {
                 // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
-                bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
-                                 d.lp_scratch, s, m_.head().rows);
+                bk::row_logprobs(d.hraw + (size_t) row * Vr_ld, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, Vr_ld);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                    ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             }

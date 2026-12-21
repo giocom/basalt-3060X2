@@ -3,7 +3,10 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include <cstdlib>
+#include <sstream>
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
@@ -55,7 +58,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
     // the split fills the main card first: a later card is often the slower one
-    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0, false, true}; }
+    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 2, false, true}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
@@ -65,6 +68,60 @@ public:
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
+    }
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args,
+                    program::CommonOptions& o, int& code) const override {
+        using model::Flag;
+        const std::string text = value.text != nullptr ? value.text : "";
+        switch (row.id) {
+        case Flag::control_vector:
+            o.cvec.files.push_back({text, 1.0f});
+            return true;
+        case Flag::control_vector_scaled: {
+            std::stringstream list(args.next(row.name));
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                    basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+                    code = 2;
+                    return true;
+                }
+                o.cvec.files.push_back({item.substr(0, colon), sc});
+            }
+            return true;
+        }
+        case Flag::control_vector_layer_range: {
+            model::FlagValue first, last;
+            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
+            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
+            o.cvec.first = (int) first.number;
+            o.cvec.last = (int) last.number;
+            return true;
+        }
+        case Flag::cvec_mode:
+            o.cvec.mode = text == "project" ? 0 : 1;
+            return true;
+        case Flag::cvec_dir: {
+            const std::string d = args.next(row.name);
+            if (d == "per-layer") {
+                o.cvec.single = -1;
+            } else if (d.rfind("single:", 0) == 0) {
+                model::FlagValue layer;
+                if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
+                o.cvec.single = (int) layer.number;
+            } else {
+                basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str());
+                code = 2;
+                return true;
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;

@@ -32,6 +32,7 @@ public:
     /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM.
     bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
     bool staged() const { return impl_ != nullptr; }
+    int device() const;
     const Geometry& geometry() const;
     void set_lender(basalt::vision::RegionLender lender);
     uint64_t weights_bytes() const;
