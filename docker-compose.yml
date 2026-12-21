@@ -198,7 +198,9 @@ services:
 
         for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"):
             eng.pop(k, None)
-        refusal_on = (is_qwen_fn or is_qwen4 or is_muse) and refusal_raw in ("ON", "TRUE", "1")
+        if is_muse and refusal_raw in ("ON", "TRUE", "1") and "tp2" not in img_name.lower():
+            print(f"[entrypoint] warning: Muse-Glimmer REFUSAL=ON requires BASALT_IMAGE=basalt:sm86-muse-tp2 (current: {img_name}); disabling refusal", flush=True)
+        refusal_on = (is_qwen_fn or is_qwen4 or (is_muse and "tp2" in img_name.lower())) and refusal_raw in ("ON", "TRUE", "1")
         refusal_range = [1, 51] if is_muse else ([12, 29] if is_qwen4 else [4, 44])
         if refusal_range_raw:
             parts = refusal_range_raw.replace(",", " ").replace(":", " ").replace("-", " ").split()
