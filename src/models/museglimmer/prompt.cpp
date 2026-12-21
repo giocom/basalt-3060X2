@@ -327,7 +327,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
 }
 
 void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                            cudaStream_t st, const std::function<void(int, float*, int, int, cudaStream_t)>& allreduce) {
+                            cudaStream_t st,
+                            const std::function<void(int, float*, int, int, cudaStream_t,
+                                                     const std::function<void(int, int)>&)>& allreduce) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& rg = m.rank_geo();
     const int E = rg.n_embd;
@@ -350,14 +352,16 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
         a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
-        allreduce(rank, tmp_, rows, E, st);
+        allreduce(rank, tmp_, rows, E, st, [&](int r0, int nr) {
+            fp4d::quantize(att_ + (size_t) r0 * qd, nr, qd, qd, a4_, gs_, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, nr, tmp_ + (size_t) r0 * E, E, false, st);
+        });
         add_norm(x_, tmp_, w.post_attn, rg.post_eps, rows, E, st);
-        fp4d::rms_norm_quantize_static(x_, w.ffn_norm, rg.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-        allreduce(rank, mlp_, rows, E, st);
+        allreduce(rank, mlp_, rows, E, st, [&](int r0, int nr) {
+            fp4d::rms_norm_quantize_static(x_ + (size_t) r0 * E, w.ffn_norm, rg.rms_eps, nr, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, nr, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, nr, mlp_ + (size_t) r0 * E, E, false, st);
+        });
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
         ffn_end(fe, rows, E, st);

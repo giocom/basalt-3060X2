@@ -189,6 +189,7 @@ private:
     Mat tp_head_[2];
     float* tp_output_norm_[2] = {nullptr, nullptr};
     uint64_t tp_weight_bytes_[2] = {0, 0};
+    void* embd_host_ = nullptr;              ///< [TP=2] mapped pinned Host RAM token_embd.weight
 };
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

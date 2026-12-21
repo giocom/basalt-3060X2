@@ -85,7 +85,23 @@ void tp_push_logits_f32(const float* local_y, float* peer_logits_dst, int T, int
 /// Rank 0 waits for Rank 1's tp_push_logits_f32 signal (and for TpLink::Host scatters `sync.h_logits` into `dst_r1`).
 void tp_wait_logits(float* dst_r1, int T, int r1, int ld_dst, const TpSync& sync, void* stream);
 
+/// Fused zero-doorbell CUDA-graph-safe FP32 All-Reduce + Post-Norm + Residual + Next-Norm (BF16 and/or FP32 out).
+/// Eliminates intermediate DRAM round-trip of `in_local` and fuses 2 kernels into 1 per sublayer.
+/// Requires `1 <= rows <= 16`, `width <= 8192`, `width % 4 == 0`, `rows * width <= sync.max_f32_elems`.
+void tp_allreduce_norm(const float* in_local, float* x_resid,
+                       const float* w_post, float eps_post,
+                       const float* w_next, float eps_next,
+                       void* out_bf16, float* out_f32,
+                       int rows, int width, const TpSync& sync, void* stream);
+
 /// Local vectorized FP32 accumulation: inout[i] += peer[i] (`n_elems` divisible by 4).
 void tp_add_f32(float* inout, const float* peer, int64_t n_elems, void* stream);
+
+/// Prompt Reduce-Scatter local sum: sums `inout[i] + peer[i]` in full FP32, rounds once to BF16,
+/// writes BF16 into `out_bf16[i]` AND writes the identical rounded BF16-as-FP32 value back to `inout[i]`.
+void tp_add_pack_bf16(float* inout, const float* peer, uint16_t* out_bf16, int64_t n_elems, void* stream);
+
+/// Prompt All-Gather unpack: widens BF16 `in_bf16[i]` to FP32 `out_f32[i]` (`n_elems` divisible by 4).
+void tp_unpack_bf16_to_f32(const uint16_t* in_bf16, float* out_f32, int64_t n_elems, void* stream);
 
 }  // namespace basalt::models::museglimmer

@@ -4,6 +4,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -323,6 +324,188 @@ tp_scatter_logits_kernel(const float* __restrict__ src_packed, float* __restrict
     }
 }
 
+// Fused 2-GPU FP32 All-Reduce + Post-Norm + Residual + Next-Norm (1 block per row, 512 threads, up to 8192 width).
+template <int kThreads, int kMaxV4>
+__global__ void __launch_bounds__(kThreads)
+tp_allreduce_norm_kernel(const float* __restrict__ in_local, float* __restrict__ x_resid,
+                         const float* __restrict__ w_post, float eps_post,
+                         const float* __restrict__ w_next, float eps_next,
+                         uint16_t* __restrict__ out_bf16, float* __restrict__ out_f32,
+                         const float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
+                         int width, int slot_stride,
+                         uint64_t* my_epoch, const uint64_t* my_sig, uint64_t* peer_sig,
+                         uint32_t* arrive_cnt, uint64_t* local_ready,
+                         const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    basalt::kernels::pdl_wait();
+    __shared__ float s_part[kThreads / 32];
+    __shared__ uint64_t s_ep;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r = blockIdx.x;
+    const int n4 = width >> 2;
+    if (tid == 0) s_ep = *my_epoch + 1ull;
+    __syncthreads();
+    const uint64_t ep = s_ep;
+    const int slot = static_cast<int>(ep & (TpSync::kSlots - 1));
+
+    const float4* in4 = reinterpret_cast<const float4*>(in_local + (size_t) r * width);
+    float4* x4 = reinterpret_cast<float4*>(x_resid + (size_t) r * width);
+    const float4* my_slot = reinterpret_cast<const float4*>(my_recv_base + (size_t) slot * (size_t) slot_stride + (size_t) r * width);
+    float4* peer_slot = reinterpret_cast<float4*>(peer_recv_base + (size_t) slot * (size_t) slot_stride + (size_t) r * width);
+
+    // 1. Load partial in_local into registers and immediately PUSH over P2P
+    float4 a[kMaxV4];
+#pragma unroll
+    for (int j = 0; j < kMaxV4; ++j) {
+        const int i = tid + j * kThreads;
+        if (i < n4) {
+            a[j] = in4[i];
+            st_wt_v4_f32(&peer_slot[i], a[j]);
+        }
+    }
+    // 2. Overlap local DRAM reads of x_resid & w_post while P2P writes are in flight
+    float4 xv[kMaxV4], wp[kMaxV4];
+    const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+#pragma unroll
+    for (int j = 0; j < kMaxV4; ++j) {
+        const int i = tid + j * kThreads;
+        if (i < n4) {
+            xv[j] = x4[i];
+            wp[j] = wp4[i];
+        }
+    }
+    __syncthreads();
+
+    // 3. Cross-GPU epoch sync
+    if (tid == 0) {
+        __threadfence_system();
+        if (gridDim.x == 1) {
+            *my_epoch = ep;
+            st_release_sys_u64(peer_sig, ep);
+            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        } else {
+            const uint32_t prev = atomicAdd(arrive_cnt, 1u);
+            if (prev + 1u == static_cast<uint32_t>(gridDim.x)) {
+                *arrive_cnt = 0u;
+                *my_epoch = ep;
+                st_release_sys_u64(peer_sig, ep);
+                spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+                st_release_gpu_u64(local_ready, ep);
+            } else {
+                spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+            }
+        }
+    }
+    __syncthreads();
+
+    // 4. Sum a + peer in registers & compute post-norm sum of squares
+    float ss1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kMaxV4; ++j) {
+        const int i = tid + j * kThreads;
+        if (i < n4) {
+            const float4 b = ld_cg_v4_f32(&my_slot[i]);
+            a[j].x += b.x; a[j].y += b.y; a[j].z += b.z; a[j].w += b.w;
+            ss1 = fmaf(a[j].x, a[j].x, ss1);
+            ss1 = fmaf(a[j].y, a[j].y, ss1);
+            ss1 = fmaf(a[j].z, a[j].z, ss1);
+            ss1 = fmaf(a[j].w, a[j].w, ss1);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss1 += __shfl_xor_sync(0xffffffffu, ss1, o);
+    if (lane == 0) s_part[warp] = ss1;
+    __syncthreads();
+    float tot1 = 0.f;
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) tot1 += s_part[w];
+    const float inv1 = rsqrtf(tot1 / (float) width + eps_post);
+    __syncthreads();
+
+    // 5. Residual update x += a * inv1 * w_post, store x, accumulate next-norm sum of squares
+    float ss2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kMaxV4; ++j) {
+        const int i = tid + j * kThreads;
+        if (i < n4) {
+            xv[j].x = fmaf(a[j].x * inv1, wp[j].x, xv[j].x);
+            xv[j].y = fmaf(a[j].y * inv1, wp[j].y, xv[j].y);
+            xv[j].z = fmaf(a[j].z * inv1, wp[j].z, xv[j].z);
+            xv[j].w = fmaf(a[j].w * inv1, wp[j].w, xv[j].w);
+            x4[i] = xv[j];
+            ss2 = fmaf(xv[j].x, xv[j].x, ss2);
+            ss2 = fmaf(xv[j].y, xv[j].y, ss2);
+            ss2 = fmaf(xv[j].z, xv[j].z, ss2);
+            ss2 = fmaf(xv[j].w, xv[j].w, ss2);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+    if (lane == 0) s_part[warp] = ss2;
+    __syncthreads();
+    float tot2 = 0.f;
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) tot2 += s_part[w];
+    const float inv2 = rsqrtf(tot2 / (float) width + eps_next);
+
+    // 6. Write normalized next input (BF16 to out_bf16 and/or FP32 to out_f32)
+    const float4* wn4 = reinterpret_cast<const float4*>(w_next);
+    uint2* ob4 = out_bf16 ? reinterpret_cast<uint2*>(out_bf16 + (size_t) r * width) : nullptr;
+    float4* of4 = out_f32 ? reinterpret_cast<float4*>(out_f32 + (size_t) r * width) : nullptr;
+#pragma unroll
+    for (int j = 0; j < kMaxV4; ++j) {
+        const int i = tid + j * kThreads;
+        if (i < n4) {
+            const float4 wn = wn4[i];
+            const float o0 = xv[j].x * inv2 * wn.x;
+            const float o1 = xv[j].y * inv2 * wn.y;
+            const float o2 = xv[j].z * inv2 * wn.z;
+            const float o3 = xv[j].w * inv2 * wn.w;
+            if (ob4) {
+                const uint32_t lo = (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(o0)) |
+                                    ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(o1)) << 16);
+                const uint32_t hi = (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(o2)) |
+                                    ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(o3)) << 16);
+                ob4[i] = make_uint2(lo, hi);
+            }
+            if (of4) of4[i] = make_float4(o0, o1, o2, o3);
+        }
+    }
+    basalt::kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256)
+tp_add_pack_bf16_kernel(float4* __restrict__ inout, const float4* __restrict__ peer,
+                        uint2* __restrict__ out_bf16, int64_t n4) {
+    const int64_t gid = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    for (int64_t i = gid; i < n4; i += stride) {
+        const float4 a = inout[i];
+        const float4 b = peer[i];
+        const __nv_bfloat16 b0 = __float2bfloat16_rn(a.x + b.x);
+        const __nv_bfloat16 b1 = __float2bfloat16_rn(a.y + b.y);
+        const __nv_bfloat16 b2 = __float2bfloat16_rn(a.z + b.z);
+        const __nv_bfloat16 b3 = __float2bfloat16_rn(a.w + b.w);
+        const uint32_t lo = (uint32_t) __bfloat16_as_ushort(b0) | ((uint32_t) __bfloat16_as_ushort(b1) << 16);
+        const uint32_t hi = (uint32_t) __bfloat16_as_ushort(b2) | ((uint32_t) __bfloat16_as_ushort(b3) << 16);
+        out_bf16[i] = make_uint2(lo, hi);
+        inout[i] = make_float4(__bfloat162float(b0), __bfloat162float(b1), __bfloat162float(b2), __bfloat162float(b3));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+tp_unpack_bf16_to_f32_kernel(const uint2* __restrict__ in_bf16, float4* __restrict__ out_f32, int64_t n4) {
+    const int64_t gid = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * 256;
+    for (int64_t i = gid; i < n4; i += stride) {
+        const uint2 p = in_bf16[i];
+        const float f0 = __bfloat162float(__ushort_as_bfloat16((uint16_t) (p.x & 0xffffu)));
+        const float f1 = __bfloat162float(__ushort_as_bfloat16((uint16_t) (p.x >> 16)));
+        const float f2 = __bfloat162float(__ushort_as_bfloat16((uint16_t) (p.y & 0xffffu)));
+        const float f3 = __bfloat162float(__ushort_as_bfloat16((uint16_t) (p.y >> 16)));
+        out_f32[i] = make_float4(f0, f1, f2, f3);
+    }
+}
+
 __global__ void __launch_bounds__(256)
 tp_add_f32_kernel(float4* __restrict__ inout, const float4* __restrict__ peer, int64_t n4) {
     const int64_t gid = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -625,12 +808,45 @@ void tp_wait_logits(float* dst_r1, int T, int r1, int ld_dst, const TpSync& sync
     }
 }
 
+void tp_allreduce_norm(const float* in_local, float* x_resid,
+                       const float* w_post, float eps_post,
+                       const float* w_next, float eps_next,
+                       void* out_bf16, float* out_f32,
+                       int rows, int width, const TpSync& sync, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    basalt::kernels::launch_pdl(tp_allreduce_norm_kernel<512, 4>, dim3((unsigned) rows), dim3(512), 0, cs,
+                                in_local, x_resid, w_post, eps_post, w_next, eps_next,
+                                static_cast<uint16_t*>(out_bf16), out_f32,
+                                sync.my_recv_f32, sync.peer_recv_f32,
+                                width, sync.max_f32_elems,
+                                sync.my_epoch, sync.my_sig, sync.peer_sig,
+                                sync.arrive_cnt, sync.local_ready, sync.d_abort, sync.d_timeout);
+}
+
 void tp_add_f32(float* inout, const float* peer, int64_t n_elems, void* stream) {
     if (n_elems <= 0) return;
     const int64_t n4 = n_elems >> 2;
     const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
     tp_add_f32_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<float4*>(inout), reinterpret_cast<const float4*>(peer), n4);
+}
+
+void tp_add_pack_bf16(float* inout, const float* peer, uint16_t* out_bf16, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_add_pack_bf16_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<float4*>(inout), reinterpret_cast<const float4*>(peer),
+        reinterpret_cast<uint2*>(out_bf16), n4);
+}
+
+void tp_unpack_bf16_to_f32(const uint16_t* in_bf16, float* out_f32, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_unpack_bf16_to_f32_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint2*>(in_bf16), reinterpret_cast<float4*>(out_f32), n4);
 }
 
 }  // namespace basalt::models::museglimmer

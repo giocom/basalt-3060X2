@@ -160,6 +160,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -325,9 +326,26 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     if (tp_) {
+        // Place token_embd.weight (~722 MiB) in mapped pinned Host RAM (O(1) row lookup: ~59 KB/window over PCIe)
+        // to free 722 MiB on GPU 0 so the LM head stays 50/50 symmetric even with --vision + 256K context.
         load_dev_ = tp_devs_[0];
-        if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
-        tp_weight_bytes_[0] += (uint64_t) kernels::nvfp4p::bytes(Vr, E);
+        {
+            namespace nvfp4p = basalt::kernels::nvfp4p;
+            const TensorRef* te = pack_.find("token_embd.weight");
+            if (!te || te->type != kTypeNvfp4Planes || te->bytes != (uint64_t) nvfp4p::bytes(Vr, E))
+                return fail("token_embd.weight is missing or invalid NVFP4_PLANES");
+            if (cudaHostAlloc(&embd_host_, (size_t) te->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                return fail("out of pinned Host RAM for token_embd.weight");
+            if (!platform::pread_all(fd_, embd_host_, (size_t) te->bytes, te->offset))
+                return fail("cannot read token_embd.weight into Host RAM");
+            void* d_emb = nullptr;
+            if (cudaHostGetDevicePointer(&d_emb, embd_host_, 0) != cudaSuccess)
+                return fail("token_embd Host RAM is not device-mapped");
+            embd_.w = static_cast<const uint8_t*>(d_emb);
+            embd_.rows = Vr;
+            embd_.K = E;
+            if (!(embd_.scale = small_f32("token_embd.scale", reads, file, err))) return fail(err);
+        }
         if (!tp_load_row_shard("output", Vr, E, 0, tp_vr0_, 0, reads, file, tp_head_[0], err) ||
             !tp_load_row_shard("output", Vr, E, tp_vr0_, tp_vr1_, 1, reads, file, tp_head_[1], err))
             return fail(err);

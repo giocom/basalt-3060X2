@@ -70,9 +70,10 @@ public:
     /// [TP=2] Embed tokens or picture rows into x_rows() and stage positions into pos_rows() (returns pos_rows()).
     const int32_t* embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     const int32_t* embed_rows(const float* rows_in, int rows, int64_t pos0, cudaStream_t st);
-    /// [TP=2] Run all layers on `rank` (0 or 1), calling `allreduce(rank, buf, rows, E, st)` after O and Down.
+    /// [TP=2] Run all layers on `rank` (0 or 1), calling `allreduce(rank, buf, rows, E, st, produce)` for O and Down.
     void forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                    const std::function<void(int, float*, int, int, cudaStream_t)>& allreduce);
+                    const std::function<void(int, float*, int, int, cudaStream_t,
+                                             const std::function<void(int, int)>&)>& allreduce);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     int32_t* pos_rows() const;
     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)

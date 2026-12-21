@@ -57,9 +57,9 @@ bool tp_geometry_ok(const Pack& pack, bool vision, int64_t& vr0, int64_t& vr1, s
     const int64_t ff_h = g.n_ff / 2;
     const int64_t Vr = g.vocab_rows();
     const int64_t blocks = Vr / 128;
-    // Default 50/50 head split for max speed; when --vision is enabled, shift head to ~12/88 (GPU 0/GPU 1)
-    // to free ~270 MiB on GPU 0 (which also hosts embedding + DFlash-2 drafter + vision workspace) so 256K fits on 12GB cards.
-    const int64_t b0 = vision ? std::max<int64_t>(1, blocks / 8) : (blocks + 1) / 2;
+    (void) vision;
+    // token_embd lives in mapped pinned Host RAM (0 MiB GPU 0 VRAM), so head stays 50/50 symmetric even with --vision.
+    const int64_t b0 = (blocks + 1) / 2;
     vr0 = b0 * 128;
     vr1 = Vr - vr0;
     if (!nvfp4p::fits(qd_h, E) || !nvfp4p::fits(kd_h, E) || !nvfp4p::fits(E, qd_h) ||
@@ -387,7 +387,9 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;
-        if (name == "token_embd.weight" || name == "token_embd.scale") {
+        if (name == "token_embd.weight") {
+            continue;   // mapped pinned Host RAM (0 MiB GPU 0 VRAM)
+        } else if (name == "token_embd.scale") {
             w_card[0] += core::cuda_malloc_bytes(t.bytes);
         } else if (name == "output.weight") {
             const uint64_t b0 = (uint64_t) kernels::nvfp4p::bytes(vr0, g.n_embd);

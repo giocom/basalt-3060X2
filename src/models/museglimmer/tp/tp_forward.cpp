@@ -20,8 +20,13 @@ TpShared::~TpShared() {
     }
     for (int r = 0; r < 2; ++r) {
         const core::OnDevice on(devs[r]);
+        if (copy_stream[r]) cudaStreamSynchronize(copy_stream[r]);
+        if (copy_stream[r]) cudaStreamDestroy(copy_stream[r]);
         if (prompt_ready[r]) cudaEventDestroy(prompt_ready[r]);
         if (prompt_copied[r]) cudaEventDestroy(prompt_copied[r]);
+        if (rs_compute_done[r]) cudaEventDestroy(rs_compute_done[r]);
+        if (rs_copy_done[r]) cudaEventDestroy(rs_copy_done[r]);
+        if (ag_ready[r]) cudaEventDestroy(ag_ready[r]);
         if (prompt_recv[r] && prompt_recv_owned[r]) cudaFree(prompt_recv[r]);
         if (host_prompt[r]) cudaFreeHost(host_prompt[r]);
     }
@@ -64,20 +69,33 @@ bool TpShared::init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::strin
     if (!tp_sync_alloc(sync, devs[0], devs[1], max_ar_elems, host_logits_elems, link, err)) return false;
 
     const size_t prompt_bytes = (size_t) kChunk * (size_t) E * sizeof(float);
+    const size_t half_f32 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    const size_t need_pipe = half_f32 + 2u * half_bf16;   // 26 + 13 + 13 = 52 MiB <= 66 MiB attn_pool
     PromptPath* ppaths[2] = {&sh0.prompt, &sh->prompt};
     for (int r = 0; r < 2; ++r) {
         const core::OnDevice on(devs[r]);
         bool mem_ok = true;
-        if (ppaths[r]->attn_pool_bytes() >= prompt_bytes && ppaths[r]->attn_pool_f32() != nullptr) {
-            prompt_recv[r] = ppaths[r]->attn_pool_f32();
+        uint8_t* pool_base = nullptr;
+        if (ppaths[r]->attn_pool_bytes() >= std::max(prompt_bytes, need_pipe) && ppaths[r]->attn_pool_f32() != nullptr) {
+            pool_base = reinterpret_cast<uint8_t*>(ppaths[r]->attn_pool_f32());
             prompt_recv_owned[r] = false;
         } else {
-            mem_ok = cudaMalloc(&prompt_recv[r], prompt_bytes) == cudaSuccess;
+            mem_ok = cudaMalloc(&pool_base, std::max(prompt_bytes, need_pipe)) == cudaSuccess;
             prompt_recv_owned[r] = mem_ok;
         }
+        if (mem_ok) {
+            prompt_recv[r] = reinterpret_cast<float*>(pool_base);
+            bf16_send[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32);
+            bf16_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32 + half_bf16);
+        }
         if (!mem_ok ||
+            cudaStreamCreateWithFlags(&copy_stream[r], cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&prompt_ready[r], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&prompt_copied[r], cudaEventDisableTiming) != cudaSuccess) {
+            cudaEventCreateWithFlags(&prompt_copied[r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&rs_compute_done[r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&rs_copy_done[r], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ag_ready[r], cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
             err = "out of device memory for TP prompt All-Reduce buffers on CUDA" + std::to_string(devs[r]);
             return false;
@@ -126,6 +144,59 @@ void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStr
         cudaMemcpyAsync(prompt_recv[rank], host_prompt[peer], bytes, cudaMemcpyHostToDevice, st);
     }
     tp_add_f32(inout, prompt_recv[rank], n_elems, st);
+}
+
+void TpShared::prompt_pipelined_ar(int rank, float* inout, int rows, int E, cudaStream_t st,
+                                   const std::function<void(int r0, int nr)>& produce) {
+    if (link != TpLink::P2P || rows < 512) {
+        produce(0, rows);
+        prompt_allreduce(rank, inout, rows, E, st);
+        return;
+    }
+    const int peer = rank ^ 1;
+    const int r_mid = rows / 2;   // <= kChunk/2 (1024); both halves fit in 26 MiB FP32 / 13 MiB BF16 buffers
+    const int r0_n = r_mid;
+    const int r1_n = rows - r_mid;
+    // Half A is what this rank sends to peer; Half B is what this rank owns & sums locally
+    const int offA = (rank == 0) ? r_mid : 0;
+    const int rowsA = (rank == 0) ? r1_n : r0_n;
+    const int offB = (rank == 0) ? 0 : r_mid;
+    const int rowsB = (rank == 0) ? r0_n : r1_n;
+
+    // 1. Signal that this rank's qp_+qg_ (prompt_recv[rank]) is dead & safe for peer to overwrite
+    cudaEventRecord(prompt_copied[rank], st);
+    bar.arrive_and_wait(rank);
+
+    // 2. Compute Half A -> immediately launch FP32 Reduce-Scatter on dedicated copy_stream
+    produce(offA, rowsA);
+    cudaEventRecord(rs_compute_done[rank], st);
+    cudaStreamWaitEvent(copy_stream[rank], rs_compute_done[rank], 0);
+    cudaStreamWaitEvent(copy_stream[rank], prompt_copied[peer], 0);
+    cudaMemcpyPeerAsync(prompt_recv[peer], devs[peer], inout + (size_t) offA * E, devs[rank],
+                        (size_t) rowsA * (size_t) E * sizeof(float), copy_stream[rank]);
+    cudaEventRecord(rs_copy_done[rank], copy_stream[rank]);
+
+    // 3. Overlap Half B compute while copy_stream transfers Half A over PCIe!
+    produce(offB, rowsB);
+    bar.arrive_and_wait(rank);
+
+    // 4. Wait for peer's Half B partial -> FP32 sum + BF16 pack (writes rounded BF16-as-FP32 to inout[offB] for bit-symmetry)
+    cudaStreamWaitEvent(st, rs_copy_done[peer], 0);
+    tp_add_pack_bf16(inout + (size_t) offB * E, prompt_recv[rank], bf16_send[rank], (int64_t) rowsB * E, st);
+
+    // 5. Signal that Half B is done (att_ is 100% dead) -> BF16 All-Gather (13.6 MB)
+    cudaEventRecord(prompt_ready[rank], st);
+    bar.arrive_and_wait(rank);
+    cudaStreamWaitEvent(st, prompt_ready[peer], 0);
+    cudaMemcpyPeerAsync(bf16_recv[peer], devs[peer], bf16_send[rank], devs[rank],
+                        (size_t) rowsB * (size_t) E * sizeof(uint16_t), st);
+    cudaEventRecord(ag_ready[rank], st);
+    bar.arrive_and_wait(rank);
+
+    // 6. Wait for peer's BF16 All-Gather (and our own RS send to finish reading offA) -> unpack to FP32
+    cudaStreamWaitEvent(st, ag_ready[peer], 0);
+    cudaStreamWaitEvent(st, rs_copy_done[rank], 0);
+    tp_unpack_bf16_to_f32(bf16_recv[rank], inout + (size_t) offA * E, (int64_t) rowsA * E, st);
 }
 
 bool Session::tp_init(std::string& err) {
@@ -190,14 +261,18 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         a.tree = p.tree;
         attn_rows(a, qd, rows, st);
 
-        // 3. Local O projection -> partial FP32 [rows][E] -> P2P All-Reduce #1
+        // 3+4. Local O projection -> fused P2P All-Reduce + post_attn norm + residual + ffn_norm (1 kernel, 0 DRAM round-trip!)
         product(x, w.o, x.tmp, E, rows, x.act, st);
-        tp_allreduce_f32(x.tmp, x.tmp, rows * E, sy, st);
+        const bool use_fused = (rows <= 16 && E <= 8192);
+        if (use_fused) {
+            tp_allreduce_norm(x.tmp, x.x, w.post_attn, rg.post_eps, w.ffn_norm, rg.rms_eps,
+                              x.act, nullptr, rows, E, sy, st);
+        } else {
+            tp_allreduce_f32(x.tmp, x.tmp, rows * E, sy, st);
+            add_norm_pack(x.x, x.tmp, w.post_attn, rg.post_eps, w.ffn_norm, rg.rms_eps, x.act, rows, E, st);
+        }
 
-        // 4. Replicated post-attention norm + residual + FFN input norm
-        add_norm_pack(x.x, x.tmp, w.post_attn, rg.post_eps, w.ffn_norm, rg.rms_eps, x.act, rows, E, st);
-
-        // 5. Local SwiGLU (half FFN) + local Down projection -> partial FP32 [rows][E] -> P2P All-Reduce #2
+        // 5+6. Local SwiGLU (half FFN) + local Down -> fused P2P All-Reduce + post_ffw norm + residual + next norm
         wg::Call c;
         c.fmt = wg::Format::Nvfp4;
         c.K = E;
@@ -208,17 +283,23 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         c.act_out = x.act_h;
         wg::gemm(c, x.act, rows, x.ws, st);
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
-        tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
-
-        // 6. Replicated post-FFW norm + residual + next layer attn_norm (or final output_norm)
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
-        if (l + 1 < rg.n_layers) {
-            fe.next_w = m_.layer(l + 1, rank).attn_norm, fe.act = x.act;
+        if (use_fused) {
+            const bool has_next = (l + 1 < rg.n_layers);
+            tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps,
+                              has_next ? m_.layer(l + 1, rank).attn_norm : m_.output_norm(rank), rg.rms_eps,
+                              has_next ? x.act : nullptr, has_next ? nullptr : x.xn,
+                              rows, E, sy, st);
         } else {
-            fe.next_w = m_.output_norm(rank), fe.xn = x.xn;
+            tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
+            FfnEnd fe;
+            fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+            if (l + 1 < rg.n_layers) {
+                fe.next_w = m_.layer(l + 1, rank).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(rank), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
 
         // 7. DFlash-2 taps directly on Rank 0 (zero P2P copies!)
         if (rank == 0) {
@@ -351,8 +432,9 @@ void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int6
 
     // Step 2: Run all 52 layers in lockstep across both GPUs using 2 host threads (zero host-device sync inside loop!)
     std::exception_ptr e0, e1;
-    auto ar_cb = [&](int rank, float* inout, int rows, int width, cudaStream_t st) {
-        tp.prompt_allreduce(rank, inout, rows, width, st);
+    auto ar_cb = [&](int rank, float* inout, int rows, int width, cudaStream_t st,
+                     const std::function<void(int, int)>& produce) {
+        tp.prompt_pipelined_ar(rank, inout, rows, width, st, produce);
     };
 
     tp.bar.reset_abort();

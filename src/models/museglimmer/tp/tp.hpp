@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,12 +48,18 @@ struct TpShared {
     std::unique_ptr<Shared> sh;               ///< Rank 1's forward scratch + PromptPath (drafter = false)
     TpSync sync[2];                           ///< Zero-doorbell CUDA-graph-safe sync pair
 
-    // Prompt DMA All-Reduce buffers & synchronization
-    float* prompt_recv[2] = {nullptr, nullptr};   ///< [kChunk][E] FP32 per card (aliased into PromptPath attn pool when possible)
+    // Prompt DMA All-Reduce buffers & synchronization (pipelined FP32 Reduce-Scatter + BF16 All-Gather)
+    float* prompt_recv[2] = {nullptr, nullptr};     ///< [kChunk/2][E] FP32 (or [kChunk][E] on Host)
+    uint16_t* bf16_send[2] = {nullptr, nullptr};    ///< [kChunk/2][E] BF16 (P2P All-Gather send)
+    uint16_t* bf16_recv[2] = {nullptr, nullptr};    ///< [kChunk/2][E] BF16 (P2P All-Gather recv)
     bool prompt_recv_owned[2] = {false, false};
-    float* host_prompt[2] = {nullptr, nullptr};   ///< TpLink::Host only: pinned staging [kChunk][E]
+    float* host_prompt[2] = {nullptr, nullptr};     ///< TpLink::Host only: pinned staging [kChunk][E]
+    cudaStream_t copy_stream[2] = {nullptr, nullptr};  ///< Dedicated DMA copy streams for overlapped Reduce-Scatter
     cudaEvent_t prompt_ready[2] = {nullptr, nullptr};
     cudaEvent_t prompt_copied[2] = {nullptr, nullptr};
+    cudaEvent_t rs_compute_done[2] = {nullptr, nullptr};
+    cudaEvent_t rs_copy_done[2] = {nullptr, nullptr};
+    cudaEvent_t ag_ready[2] = {nullptr, nullptr};
     cudaEvent_t embed_done = nullptr;
     TpHostBarrier bar;
 
@@ -62,9 +69,12 @@ struct TpShared {
     ~TpShared();
     bool init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::string& err);
     bool sync_streams() const;
-    /// Synchronized prompt FP32 All-Reduce across both ranks (called from both host threads simultaneously).
-    /// Replaces `inout` [rows][E] with `inout_r0 + inout_r1` on both ranks.
+    /// Synchronized prompt FP32 All-Reduce across both ranks (small chunks / Host link).
     void prompt_allreduce(int rank, float* inout, int rows, int E, cudaStream_t st);
+    /// Pipelined 2-half prompt sublayer: overlaps Half A's FP32 Reduce-Scatter (27 MB) with Half B's compute,
+    /// then performs FP32 sum + BF16 All-Gather (13.6 MB) for 100% bit-identical results on both ranks.
+    void prompt_pipelined_ar(int rank, float* inout, int rows, int E, cudaStream_t st,
+                             const std::function<void(int r0, int nr)>& produce);
 };
 
 /// Dry run of a TP=2 start (memory_plan.hpp).
