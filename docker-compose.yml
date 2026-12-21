@@ -29,6 +29,7 @@ services:
       - MODEL=${MODEL:-Qwen3.8-FN-UD-Q4_K_XL}
       - MODEL_ALIAS=${MODEL_ALIAS:-qwen3.8-flash-next}
       - GPUS=${GPUS:-0,1}
+      - BASALT_IMAGE=${BASALT_IMAGE:-basalt:sm86}
       - GPU_MODE=${GPU_MODE:-peer}
       - GPU_SHARE=${GPU_SHARE:-}
       - MAX_LEN=${MAX_LEN:-262144}
@@ -124,6 +125,9 @@ services:
         is_glm = "glm" in m.lower()
         is_mistral5 = "mistral5" in m.lower() or "nemochonk" in m.lower()
         is_muse = "muse" in m.lower() or "glimmer" in m.lower()
+        img_name = env_clean("BASALT_IMAGE", "basalt:sm86")
+        if is_muse and gpu_mode == "tensor" and "tp2" not in img_name.lower():
+            print(f"[entrypoint] warning: Muse-Glimmer GPU_MODE=tensor requires BASALT_IMAGE=basalt:sm86-muse-tp2 (current: {img_name})", flush=True)
 
         if kv_cache and kv_cache not in ("auto", "default") and not is_glm:
             mdl["kv"] = kv_cache
@@ -176,6 +180,8 @@ services:
 
         if spec_mode in ("OFF", "NONE", "0", "FALSE"):
             eng["spec"] = 0
+        elif spec_mode == "AUTO":
+            eng.pop("spec", None)
         elif draft_toks > 0:
             eng["spec"] = draft_toks + 1
         else:
