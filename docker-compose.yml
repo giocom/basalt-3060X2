@@ -49,6 +49,7 @@ services:
       - REFUSAL=${REFUSAL:-OFF}
       - REFUSAL_SCALE=${REFUSAL_SCALE:-1.0}
       - REFUSAL_VECTOR=${REFUSAL_VECTOR:-}
+      - REFUSAL_LAYER_RANGE=${REFUSAL_LAYER_RANGE:-}
       - FIT_MAX_TOKENS=${FIT_MAX_TOKENS:-ON}
       - THINKING_LOOP_TOKENS=${THINKING_LOOP_TOKENS:-64}
       - FORCE_CALL_ON_REOPEN=${FORCE_CALL_ON_REOPEN:-ON}
@@ -90,6 +91,7 @@ services:
         refusal_raw = env_clean("REFUSAL", "OFF").upper()
         refusal_scale = env_clean("REFUSAL_SCALE", "1.0") or "1.0"
         refusal_vec = env_clean("REFUSAL_VECTOR", "")
+        refusal_range_raw = env_clean("REFUSAL_LAYER_RANGE", "")
         fit_max_raw = env_clean("FIT_MAX_TOKENS", "ON").upper()
         think_loop = int(env_clean("THINKING_LOOP_TOKENS", "64") or "64")
         cache_evict = env_clean("CACHE_EVICTION", "value").lower()
@@ -196,11 +198,16 @@ services:
 
         for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"):
             eng.pop(k, None)
-        refusal_on = (is_qwen_fn or is_qwen4) and refusal_raw in ("ON", "TRUE", "1")
-        refusal_range = [12, 29] if is_qwen4 else [4, 44]
+        refusal_on = (is_qwen_fn or is_qwen4 or is_muse) and refusal_raw in ("ON", "TRUE", "1")
+        refusal_range = [1, 51] if is_muse else ([12, 29] if is_qwen4 else [4, 44])
+        if refusal_range_raw:
+            parts = refusal_range_raw.replace(",", " ").replace(":", " ").replace("-", " ").split()
+            if len(parts) == 2:
+                refusal_range = [int(parts[0]), int(parts[1])]
         if refusal_on:
             vec_name = refusal_vec or (
-                "Qwen4-35B-A3B-refusal-projection.unit.gguf" if is_qwen4
+                "Muse-Glimmer-1.5-30B-refusal-direction.gguf" if is_muse
+                else "Qwen4-35B-A3B-refusal-projection.unit.gguf" if is_qwen4
                 else "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
             )
             if vec_name.startswith("/"):
