@@ -219,6 +219,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 }
 
 int32_t* PromptPath::pos_rows() const { return io_ + kChunk; }
+int PromptPath::model_embd() const { return m_ ? m_->geo().n_embd : 0; }
 
 const int32_t* PromptPath::embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;

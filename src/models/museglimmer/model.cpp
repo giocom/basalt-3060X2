@@ -477,13 +477,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             type = t->type, off = t->offset, bytes = t->bytes;
             return true;
         };
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
-        const uint64_t lent_b = PromptPath::bytes(rank_geo(), has_drafter(), pack_.has_stq);
+        {
+            std::optional<core::OnDevice> vis_on;
+            if (tp_) vis_on.emplace(tp_devs_[1]);
+            if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        }
+        const uint64_t lent_b = PromptPath::bytes(rank_geo(), has_drafter() && !tp_, pack_.has_stq);
         vision_extra = vis_.region_bytes() > lent_b ? vis_.region_bytes() - lent_b : 0;
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
-                          "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
+                          "of CUDA%d while they are read, %.2f GiB of it lent by the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) lent_b / (double) kGiB);
+                          vis_.device(), (double) lent_b / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare

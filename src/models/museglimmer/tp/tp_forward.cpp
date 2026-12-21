@@ -116,7 +116,23 @@ bool TpShared::init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::strin
             return false;
         }
     }
+    batch.set_cap(model::BatchShared::graph_cap(m.sessions()));
     return true;
+}
+
+void TpShared::refresh_prompt_ptrs(PromptPath& p0, PromptPath& p1) {
+    const int E = p0.model_embd();
+    const size_t half_f32 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(float) + 255u) & ~size_t(255u);
+    const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    PromptPath* ppaths[2] = {&p0, &p1};
+    for (int r = 0; r < 2; ++r) {
+        if (!prompt_recv_owned[r] && ppaths[r]->attn_pool_f32() != nullptr) {
+            uint8_t* pool_base = reinterpret_cast<uint8_t*>(ppaths[r]->attn_pool_f32());
+            prompt_recv[r] = reinterpret_cast<float*>(pool_base);
+            bf16_send[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32);
+            bf16_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32 + half_bf16);
+        }
+    }
 }
 
 void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStream_t st) {
@@ -381,11 +397,13 @@ bool Session::tp_window(int rows, int head, int64_t full_keys, float* logits, ui
         for (int i = 0; i < view_->n; ++i)
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
         gs = tp.batch.find(key);
-    } else if (auto it = tp_graphs_.find(shape); it != tp_graphs_.end()) {
-        gs = &it->second;
+    } else {
+        gs = tp_graphs_.find(shape);
     }
 
     if (!gs) {
+        if (view_) tp.batch.make_room();
+        else tp_graphs_.make_room();
         std::vector<core::CapturedGraph> fresh(2);
         for (int r = 1; r >= 0; --r) {
             const core::OnDevice on(m_.device_of(r));
@@ -395,7 +413,7 @@ bool Session::tp_window(int rows, int head, int64_t full_keys, float* logits, ui
             if (!fresh[(size_t) r].end(st, err)) return false;
         }
         if (view_) gs = &tp.batch.insert(std::move(key), std::move(fresh));
-        else gs = &tp_graphs_.emplace(shape, std::move(fresh)).first->second;
+        else gs = &tp_graphs_.insert(shape, std::move(fresh));
     }
 
     // Launch Rank 1 graph first, then Rank 0 graph (both run simultaneously in lockstep)
@@ -414,6 +432,7 @@ void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int6
     TpShared& tp = *sh_->tp;
     PromptPath& p0 = sh_->prompt;
     PromptPath& p1 = tp.sh->prompt;
+    tp.refresh_prompt_ptrs(p0, p1);
     const int E = g_.n_embd;
 
     // Step 1: Rank 0 embeds tokens (or picture rows) and copies x_rows + pos to Rank 1

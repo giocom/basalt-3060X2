@@ -20,6 +20,7 @@
 namespace basalt::models::museglimmer {
 
 class MuseGlimmerModel;
+class PromptPath;
 struct Shared;
 
 /// Simple 2-thread spin/yield host barrier for lockstep prompt All-Reduce event handoff.
@@ -68,6 +69,7 @@ struct TpShared {
 
     ~TpShared();
     bool init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::string& err);
+    void refresh_prompt_ptrs(PromptPath& p0, PromptPath& p1);
     bool sync_streams() const;
     /// Synchronized prompt FP32 All-Reduce across both ranks (small chunks / Host link).
     void prompt_allreduce(int rank, float* inout, int rows, int E, cudaStream_t st);

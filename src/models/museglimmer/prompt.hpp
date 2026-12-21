@@ -82,6 +82,7 @@ public:
     float* qg_rows() const { return qg_; }     ///< dead scratch outside forward(), >= [kChunk][E] fp32
     float* attn_pool_f32() const { return qp_; }  ///< [TP=2] contiguous qp_+qg_+att_, dead during O/Down all-reduce
     size_t attn_pool_bytes() const { return attn_pool_bytes_; }
+    int model_embd() const;
     float* dacc_base() const { return dacc_base_; }
     void set_dacc(float* p) { dacc_ = p; }
     uint8_t* draft_pool_base() const { return reinterpret_cast<uint8_t*>(wb_); }

@@ -260,7 +260,7 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
-    std::map<uint64_t, std::vector<core::CapturedGraph>> tp_graphs_;      // [TP=2] by window shape, [0]=rank0, [1]=rank1
+    model::GraphLru<std::vector<core::CapturedGraph>, uint64_t> tp_graphs_{24};  // [TP=2] bounded LRU of [0]=rank0, [1]=rank1
     int32_t* tp_io_h_ = nullptr;             // [TP=2] pinned staging ring for rank 1 io
     int32_t* tp_tree_h_ = nullptr;           // [TP=2] pinned staging ring for rank 1 tree table
     cudaEvent_t tp_stage_ev_[kStage] = {};

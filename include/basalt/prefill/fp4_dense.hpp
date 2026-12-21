@@ -74,4 +74,7 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
                             float* out_gs, void* stream);
 
+/// Releases any lazy per-device prefill scratch buffer held on the current CUDA device (re-allocated lazily on demand).
+void release_scratch();
+
 }  // namespace basalt::prefill::fp4_dense

@@ -327,7 +327,7 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
             const core::OnDevice on(tp_devs_[r]);
             core::gpu_mem_info(&free_b, &total_b);
         }
-        const uint64_t spare = r == 0 ? reserve + vision_extra : reserve;
+        const uint64_t spare = r == 1 ? reserve + vision_extra : reserve;
         core::KvFloorShape shape = kv_floor_shape(rank_pack, kv_, want, n_sess, has_drafter(), gran, 0, g.n_layers, r == 0);
         shape.label = "CUDA" + std::to_string(tp_devs_[r]);
         const uint64_t own =
@@ -428,7 +428,7 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
         c.free = ask.cards[(size_t) r].free;
         c.total = ask.cards[(size_t) r].total;
         c.weights = w_card[r];
-        c.reserve = reserve + (r == 0 ? vision_room(pack, ask.req.vision, draft) : 0);
+        c.reserve = reserve + (r == 1 ? vision_room(pack, ask.req.vision, false) : 0);
         c.workspace = tp_card_scratch_bytes(rg, g, n_sess, r == 0, draft, pack.has_stq, vr1) + kTpCardSlack;
         const core::KvFloorShape shape = kv_floor_shape(rank_pack, kv, want, n_sess, draft, gran, 0, g.n_layers, r == 0);
         c.kv_full = shape.plan.conv(want) + (r == 0 ? kSessionOwn : 0);

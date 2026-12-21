@@ -1224,6 +1224,16 @@ struct Sm86BlasCtx {
         }
         return true;
     }
+
+    void release() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (buf) {
+            cudaDeviceSynchronize();
+            cudaFree(buf);
+            buf = nullptr;
+            buf_cap = 0;
+        }
+    }
 };
 
 Sm86BlasCtx& sm86_blas_ctx() {
@@ -1232,6 +1242,8 @@ Sm86BlasCtx& sm86_blas_ctx() {
     cudaGetDevice(&dev);
     return ctxs[dev >= 0 && dev < 16 ? dev : 0];
 }
+
+void release_sm86_scratch() { sm86_blas_ctx().release(); }
 
 
 // ---- sm_86 INT8 IMMA (CUBLAS_COMPUTE_32I, ~92 TOP/s/card on RTX 3060, 2x faster than FP16->FP32) ----
@@ -2073,6 +2085,12 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
     p.q_g = input_scale;
     p.q_cols = (int) rows;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+}
+
+void release_scratch() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+    release_sm86_scratch();
+#endif
 }
 
 }  // namespace basalt::prefill::fp4_dense

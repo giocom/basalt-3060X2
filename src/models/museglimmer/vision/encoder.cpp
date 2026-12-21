@@ -1,6 +1,7 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -66,6 +67,7 @@ struct ImageEncoder::Impl {
     uint64_t host_bytes = 0;
     float inv_freq[24] = {};
 
+    int device = 0;
     basalt::vision::RegionLender lender;
     bool lent = false;
     uint8_t* base = nullptr;       // the open region
@@ -131,6 +133,7 @@ struct ImageEncoder::Impl {
     }
 
     ~Impl() {
+        const core::OnDevice on(device);
         drop();
         if (blas) cublasDestroy(blas);
         for (int i = 0; i < 2; ++i) {
@@ -143,6 +146,7 @@ struct ImageEncoder::Impl {
     }
     void drop() {
         if (!base) return;
+        const core::OnDevice on(device);
         if (s) cudaStreamSynchronize(s);
         if (cs) cudaStreamSynchronize(cs);
         cudaFree(base);
@@ -150,6 +154,7 @@ struct ImageEncoder::Impl {
         region_patches = 0;
     }
     bool open(int n, std::string& err) {
+        const core::OnDevice on(device);
         if (base && region_patches >= n) return true;
         drop();
         const uint64_t bytes = carve(nullptr, n).bytes;
@@ -174,6 +179,7 @@ struct ImageEncoder::Impl {
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
+int ImageEncoder::device() const { return impl_ ? impl_->device : 0; }
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
 void ImageEncoder::set_lender(basalt::vision::RegionLender lender) {
     if (impl_) impl_->lender = std::move(lender);
@@ -314,6 +320,7 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
     }
     // the rotary frequencies as the reference makes them in float: 1 / theta^(2j / 48)
     for (int j = 0; j < 24; ++j) m->inv_freq[j] = 1.0f / std::pow(g.theta, (float) (2 * j) / 48.0f);
+    cudaGetDevice(&m->device);
     bool ok = cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&m->cs, cudaStreamNonBlocking), "stream", err);
     for (int i = 0; ok && i < 2; ++i)
@@ -386,6 +393,7 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         return false;
     }
     Impl& m = *impl_;
+    const core::OnDevice on(m.device);
     const Geometry& g = m.g;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, H = g.heads;
     const int cell = 28 * pool;
