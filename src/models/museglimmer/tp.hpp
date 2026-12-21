@@ -1,0 +1,77 @@
+// src/models/museglimmer/tp.hpp - 2-GPU Tensor-Parallel (TP=2) state and helpers for Muse Glimmer.
+#pragma once
+
+#include "basalt/core/graph.hpp"
+#include "basalt/model/batch_window.hpp"
+#include "basalt/model/memory_plan.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/tp_comm.hpp"
+#include "models/museglimmer/pack.hpp"
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace basalt::models::museglimmer {
+
+class MuseGlimmerModel;
+struct Shared;
+
+/// Simple 2-thread spin/yield host barrier for lockstep prompt All-Reduce event handoff.
+struct TpHostBarrier {
+    std::atomic<uint64_t> epoch[2]{{0}, {0}};
+    std::atomic<bool> aborted{false};
+    uint64_t next[2] = {0, 0};
+
+    void reset_abort() { aborted.store(false, std::memory_order_release); }
+    void abort() { aborted.store(true, std::memory_order_release); }
+
+    void arrive_and_wait(int rank) {
+        const uint64_t ep = ++next[rank];
+        epoch[rank].store(ep, std::memory_order_release);
+        const int peer = rank ^ 1;
+        while (epoch[peer].load(std::memory_order_acquire) < ep) {
+            if (aborted.load(std::memory_order_acquire)) return;
+        }
+    }
+};
+
+struct TpShared {
+    int devs[2] = {0, 0};
+    TpLink link = TpLink::P2P;
+    cudaStream_t stream = nullptr;            ///< Rank 1's decode/prompt stream
+    std::unique_ptr<Shared> sh;               ///< Rank 1's forward scratch + PromptPath (drafter = false)
+    TpSync sync[2];                           ///< Zero-doorbell CUDA-graph-safe sync pair
+
+    // Prompt DMA All-Reduce buffers & synchronization
+    float* prompt_recv[2] = {nullptr, nullptr};   ///< [kChunk][E] FP32 per card (aliased into PromptPath attn pool when possible)
+    bool prompt_recv_owned[2] = {false, false};
+    float* host_prompt[2] = {nullptr, nullptr};   ///< TpLink::Host only: pinned staging [kChunk][E]
+    cudaEvent_t prompt_ready[2] = {nullptr, nullptr};
+    cudaEvent_t prompt_copied[2] = {nullptr, nullptr};
+    cudaEvent_t embed_done = nullptr;
+    TpHostBarrier bar;
+
+    // Batch window graphs (2 graphs per composition: [0]=rank 0, [1]=rank 1)
+    model::GraphLru<std::vector<core::CapturedGraph>> batch{128};
+
+    ~TpShared();
+    bool init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::string& err);
+    bool sync_streams() const;
+    /// Synchronized prompt FP32 All-Reduce across both ranks (called from both host threads simultaneously).
+    /// Replaces `inout` [rows][E] with `inout_r0 + inout_r1` on both ranks.
+    void prompt_allreduce(int rank, float* inout, int rows, int E, cudaStream_t st);
+};
+
+/// Dry run of a TP=2 start (memory_plan.hpp).
+void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
+
+/// Device scratch + PromptPath + sync bytes on a TP=2 rank (`main` = rank 0).
+uint64_t tp_card_scratch_bytes(const Geometry& rank_g, const Geometry& full_g, int sessions, bool main, bool drafter,
+                               bool has_stq, int64_t vr1 = 0);
+
+}  // namespace basalt::models::museglimmer

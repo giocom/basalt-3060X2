@@ -84,6 +84,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                else if (m_.tp()) tp_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
@@ -209,6 +210,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
+            else if (m_.tp()) tp_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

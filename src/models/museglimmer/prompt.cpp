@@ -50,6 +50,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
+    attn_pool_bytes_ = attn_pool_bytes;
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     if (has_stq) {
@@ -109,9 +110,10 @@ PromptPath::~PromptPath() {
     if (base_) cudaFree(base_);
 }
 
-bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+bool PromptPath::init(const MuseGlimmerModel& m, std::string& err, int tp_rank) {
     m_ = &m;
-    const bool use_draft = m.has_drafter();
+    tp_rank_ = tp_rank;
+    const bool use_draft = m.has_drafter() && tp_rank != 1;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
@@ -165,10 +167,11 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
-    const bool use_draft = m_->has_drafter();
+    const bool use_draft = m_->has_drafter() && tp_rank_ != 1;
     const bool has_stq = m_->pack().has_stq;
+    const Geometry& g = m_->rank_geo();
     Carve c;
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, g, use_draft, has_stq);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -176,7 +179,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, g, use_draft, has_stq);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -210,9 +213,35 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    museglimmer::embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+}
+
+int32_t* PromptPath::pos_rows() const { return io_ + kChunk; }
+
+const int32_t* PromptPath::embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = tokens[i];
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    const Mat& em = m.embedding();
+    museglimmer::embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    return io_ + kChunk;
+}
+
+const int32_t* PromptPath::embed_rows(const float* rows_in, int rows, int64_t pos0, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(rows, pos0, st);
+    cudaMemcpyAsync(x_, rows_in, (size_t) rows * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);   // rows_in may be pageable
+    return pos;
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -294,6 +323,50 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
+}
+
+void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                            cudaStream_t st, const std::function<void(int, float*, int, int, cudaStream_t)>& allreduce) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& rg = m.rank_geo();
+    const int E = rg.n_embd;
+    const int64_t qd = (int64_t) rg.n_head * rg.hd, kd = (int64_t) rg.n_kv * rg.hd, QG = 2 * qd + 2 * kd, F = rg.n_ff;
+    bk::PdlScope pdl(false, true);
+    fp4d::rms_norm_quantize(x_, m.layer(0, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
+    for (int l = 0; l < rg.n_layers; ++l) {
+        const LayerWeights& w = m.layer(l, rank);
+        const LayerShape& s = w.sh;
+        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+        p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+        a.kv = caches[(size_t) l];
+        a.out = att_;
+        attn_prompt(a, rows, st);
+        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+        allreduce(rank, tmp_, rows, E, st);
+        add_norm(x_, tmp_, w.post_attn, rg.post_eps, rows, E, st);
+        fp4d::rms_norm_quantize_static(x_, w.ffn_norm, rg.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        allreduce(rank, mlp_, rows, E, st);
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+        ffn_end(fe, rows, E, st);
+        if (l + 1 < rg.n_layers)
+            fp4d::rms_norm_quantize(x_, m.layer(l + 1, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
+        if (rank == 0) {
+            for (int j = 0; j < kTaps; ++j)
+                if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        }
     }
 }
 

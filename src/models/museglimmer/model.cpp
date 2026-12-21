@@ -309,6 +309,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
+    } else if (req.gpus.mode == program::GpuMode::Tensor && req.gpus.cards.size() > 1) {
+        if (!tp_open(req.gpus, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
@@ -322,19 +324,38 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
-    // [split] the final norm runs in the last layer's ffn_end: on that layer's card
-    load_dev_ = device_of(card_of(g.n_layers - 1));
-    if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+    if (tp_) {
+        load_dev_ = tp_devs_[0];
+        if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
+        tp_weight_bytes_[0] += (uint64_t) kernels::nvfp4p::bytes(Vr, E);
+        if (!tp_load_row_shard("output", Vr, E, 0, tp_vr0_, 0, reads, file, tp_head_[0], err) ||
+            !tp_load_row_shard("output", Vr, E, tp_vr0_, tp_vr1_, 1, reads, file, tp_head_[1], err))
+            return fail(err);
+        head_ = tp_head_[0];
+        for (int r = 0; r < 2; ++r) {
+            load_dev_ = tp_devs_[r];
+            if (!(tp_output_norm_[r] = norm("output_norm.weight", false, err))) return fail(err);
+        }
+        output_norm_ = tp_output_norm_[0];
+    } else {
+        if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+        // [split] the final norm runs in the last layer's ffn_end: on that layer's card
+        load_dev_ = device_of(card_of(g.n_layers - 1));
+        if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
+    }
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    if (req.draft && g.draft.layers > 0) {
+        const uint64_t wb_before = weight_bytes_;
+        if (!load_drafter(reads, file, err)) return fail(err);
+        if (tp_) tp_weight_bytes_[0] += (weight_bytes_ - wb_before);
+    }
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
         std::vector<float> lo(rope_lo_floats(g.hd)), hi(rope_hi_floats(g.hd, want));
         rope_tables(g.hd, g.hd / 2, g.rope_base, want, lo.data(), hi.data());
         rope_swa_.clear();
-        for (int c = 0; c < cut_.cards(); ++c) {
+        for (int c = 0; c < num_cards(); ++c) {
             load_dev_ = device_of(c);
             float* dl = (float*) device_buf(lo.size() * 4);
             float* dh = (float*) device_buf(hi.size() * 4);
@@ -346,38 +367,74 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
-    for (int l = 0; l < g.n_layers; ++l) {
-        LayerWeights& w = layers_[(size_t) l];
-        const std::string b = "blk." + std::to_string(l) + ".";
-        w.sh = g.shape(l);
-        load_dev_ = device_of(card_of(l));
-        w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
-        const uint64_t before = weight_bytes_;
-        if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
-            !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
-            !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
-            !proj_mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, w.stq_up, err) ||
-            !proj_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, w.stq_down, err))
-            return fail(err);
-        const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
-        if (g_stq != u_stq || g_stq != d_stq)
-            return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
-        layer_bytes_.push_back(weight_bytes_ - before);
-        // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
-        // layer's card
-        load_dev_ = device_of(card_of(std::max(l - 1, 0)));
-        w.attn_norm = norm(b + "attn_norm.weight", true, err);
-        load_dev_ = device_of(card_of(l));
-        if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
-            !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
-            return fail(err);
-        const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
-        const bool need_down_scale = !w.stq_down.blob;
-        if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
-            if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
+    if (tp_) {
+        tp_layers_[0].assign((size_t) g.n_layers, LayerWeights{});
+        tp_layers_[1].assign((size_t) g.n_layers, LayerWeights{});
+        std::vector<uint8_t> sc_src, sc_r0, sc_r1;
+        const int64_t ff_h = g.n_ff / 2;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const uint64_t before = weight_bytes_;
+            for (int r = 0; r < 2; ++r) {
+                LayerWeights& w = tp_layers_[r][(size_t) l];
+                w.sh = tp_geo_.shape(l);
+                w.rope = w.sh.window > 0 ? rope_swa_[(size_t) r] : rope_full_;
+                if (!tp_load_qgkv_shard(b + "attn_qgkv", qd, kd, E, r, reads, file, w.qgkv, err) ||
+                    !tp_load_row_shard(b + "ffn_gate", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.gate, err) ||
+                    !tp_load_row_shard(b + "ffn_up", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.up, err))
+                    return fail(err);
+                load_dev_ = tp_devs_[r];
+                if (!(w.attn_norm = norm(b + "attn_norm.weight", true, err)) ||
+                    !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
+                    !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) ||
+                    !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
+                    return fail(err);
+                if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
+                    !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+                    return fail(err);
+            }
+            if (!tp_load_col_shard(b + "attn_output", E, qd, reads, file,
+                                   tp_layers_[0][(size_t) l].o, tp_layers_[1][(size_t) l].o, sc_src, sc_r0, sc_r1, err) ||
+                !tp_load_col_shard(b + "ffn_down", E, g.n_ff, reads, file,
+                                   tp_layers_[0][(size_t) l].down, tp_layers_[1][(size_t) l].down, sc_src, sc_r0, sc_r1, err))
+                return fail(err);
+            layers_[(size_t) l] = tp_layers_[0][(size_t) l];
+            layer_bytes_.push_back(weight_bytes_ - before);
         }
-        if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
-            if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
+    } else {
+        for (int l = 0; l < g.n_layers; ++l) {
+            LayerWeights& w = layers_[(size_t) l];
+            const std::string b = "blk." + std::to_string(l) + ".";
+            w.sh = g.shape(l);
+            load_dev_ = device_of(card_of(l));
+            w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
+            const uint64_t before = weight_bytes_;
+            if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
+                !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
+                !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
+                !proj_mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, w.stq_up, err) ||
+                !proj_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, w.stq_down, err))
+                return fail(err);
+            const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
+            if (g_stq != u_stq || g_stq != d_stq)
+                return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
+            layer_bytes_.push_back(weight_bytes_ - before);
+            // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
+            // layer's card
+            load_dev_ = device_of(card_of(std::max(l - 1, 0)));
+            w.attn_norm = norm(b + "attn_norm.weight", true, err);
+            load_dev_ = device_of(card_of(l));
+            if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
+                !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
+                return fail(err);
+            const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
+            const bool need_down_scale = !w.stq_down.blob;
+            if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
+                if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
+            }
+            if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
+                if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
+            }
         }
     }
     if (pack_.has_stq) {
@@ -403,19 +460,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return true;
         };
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
-        vision_extra = vision_room(pack_, true, has_drafter());
+        const uint64_t lent_b = PromptPath::bytes(rank_geo(), has_drafter(), pack_.has_stq);
+        vision_extra = vis_.region_bytes() > lent_b ? vis_.region_bytes() - lent_b : 0;
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq) / (double) kGiB);
+                          (double) lent_b / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     pools_.clear();
-    for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
+    for (int c = 0; c < num_cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
     if (cut_.split()) return split_fit(want, vision_extra);
+    if (tp_) return tp_fit(want, vision_extra);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve =
@@ -448,7 +507,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    const int cards = cut_.cards();
+    const int cards = num_cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
@@ -507,8 +566,13 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
 }
 
 uint64_t MuseGlimmerModel::position_bytes(int card) const {
-    const Geometry& g = pack_.geo;
+    const Geometry& g = tp_ ? tp_geo_ : pack_.geo;
     uint64_t n = 0;
+    if (tp_) {
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv_, false);
+        return card < 0 ? 2 * n : n;
+    }
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
     return n;
@@ -537,8 +601,9 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;
-    if (ask.cards.size() != 1 && !split) {
-        p.reason = "museglimmer: the dry run covers one card or a split";
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor && ask.cards.size() == 2;
+    if (ask.cards.size() != 1 && !split && !tensor) {
+        p.reason = "museglimmer: the dry run covers one card, a split, or 2-card tensor parallel";
         return;
     }
     struct Read {
@@ -560,6 +625,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.longest = g.context_length;
     if (split) {
         plan_split_memory(ask, pack, want, kv, p);
+        return;
+    }
+    if (tensor) {
+        plan_tp_memory(ask, pack, want, kv, p);
         return;
     }
     model::CardMemory c;

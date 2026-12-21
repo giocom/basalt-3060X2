@@ -13,6 +13,7 @@
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
+#include "models/museglimmer/tp.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdint>
@@ -66,14 +67,25 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
-    std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
+    std::string gpu_report(int card) const override { return card < 0 ? std::string() : (tp_ ? tp_report((size_t) card) : split_report((size_t) card)); }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    /// Per-rank geometry (halved n_head/n_kv/n_ff in TP=2, full geometry otherwise).
+    const Geometry& rank_geo() const { return tp_ ? tp_geo_ : pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    const LayerWeights& layer(int l, int rank) const { return tp_ ? tp_layers_[rank][(size_t) l] : layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
+    const Mat& head(int rank) const { return tp_ ? tp_head_[rank] : head_; }
     const float* output_norm() const { return output_norm_; }
+    const float* output_norm(int rank) const { return tp_ ? tp_output_norm_[rank] : output_norm_; }
+    /// [TP=2] Tensor-parallel state
+    bool tp() const { return tp_; }
+    TpLink tp_link() const { return tp_link_; }
+    int64_t tp_vr0() const { return tp_vr0_; }
+    int64_t tp_vr1() const { return tp_vr1_; }
+    int num_cards() const { return tp_ ? 2 : cut_.cards(); }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
@@ -91,8 +103,8 @@ public:
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
-    int card_of(int l) const { return cut_.card_of(l); }
-    int device_of(int card) const { return cut_.device_of(card); }
+    int card_of(int l) const { return tp_ ? 0 : cut_.card_of(l); }
+    int device_of(int card) const { return tp_ ? tp_devs_[card & 1] : cut_.device_of(card); }
     /// Card `card`'s KV pool: the cells of its layers (and on the main card the sessions' fixed regions).
     core::SharedKvPool& kv_pool(int card = 0) { return *pools_[(size_t) card]; }
     const core::SharedKvPool& kv_pool(int card = 0) const { return *pools_[(size_t) card]; }
@@ -123,6 +135,18 @@ private:
     std::string split_part(size_t card) const override;
     model::Result split_fit(int64_t want, uint64_t vision_extra);
     model::Result split_pools();
+    // [TP=2] tp.cpp
+    bool tp_open(const model::GpuCards& gpus, std::string& err);
+    bool tp_load_row_shard(const std::string& name, int64_t full_rows, int64_t K, int64_t r0, int64_t nr,
+                           int rank, core::LoadPlan& reads, int file, Mat& out, std::string& err);
+    bool tp_load_qgkv_shard(const std::string& name, int64_t qd, int64_t kd, int64_t E,
+                            int rank, core::LoadPlan& reads, int file, Mat& out, std::string& err);
+    bool tp_load_col_shard(const std::string& name, int64_t rows, int64_t K,
+                           core::LoadPlan& reads, int file, Mat& out0, Mat& out1,
+                           std::vector<uint8_t>& scratch_src, std::vector<uint8_t>& scratch_r0,
+                           std::vector<uint8_t>& scratch_r1, std::string& err);
+    model::Result tp_fit(int64_t want, uint64_t vision_extra);
+    std::string tp_report(size_t card) const;
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
@@ -155,6 +179,16 @@ private:
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
+    // [TP=2]
+    bool tp_ = false;
+    int tp_devs_[2] = {0, 0};
+    TpLink tp_link_ = TpLink::P2P;
+    int64_t tp_vr0_ = 0, tp_vr1_ = 0;
+    Geometry tp_geo_;
+    std::vector<LayerWeights> tp_layers_[2];
+    Mat tp_head_[2];
+    float* tp_output_norm_[2] = {nullptr, nullptr};
+    uint64_t tp_weight_bytes_[2] = {0, 0};
 };
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

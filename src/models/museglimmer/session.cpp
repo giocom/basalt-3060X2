@@ -16,7 +16,8 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
+                int64_t hraw_rows = -1, const Geometry* ws_extra_g = nullptr) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -24,12 +25,19 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     s.act_h = a(wg::act_bytes(g.n_ff));
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
-    s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    const int64_t hr = hraw_rows > 0 ? hraw_rows : g.vocab_rows();
+    s.hraw = head ? f(R * hr) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
+    if (ws_extra_g) {
+        size_t ep = 0, et = 0;
+        window_workspace(*ws_extra_g, ep, et);
+        s.ws.partial_floats = std::max(s.ws.partial_floats, ep);
+        s.ws.tickets_n = std::max(s.ws.tickets_n, et);
+    }
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
     s.ws.tickets_n *= (size_t) groups;
@@ -97,7 +105,32 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
-bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
+uint64_t tp_card_scratch_bytes(const Geometry& rank_g, const Geometry& full_g, int sessions, bool main, bool drafter,
+                               bool has_stq, int64_t vr1_in) {
+    const int R = window_rows(sessions);
+    const bool use_draft = main && drafter && full_g.draft.layers > 0;
+    const int64_t Vr = full_g.vocab_rows();
+    const int64_t Vr1 = vr1_in > 0 ? vr1_in : (Vr - ((Vr / 128 + 1) / 2) * 128);
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Shared s;
+    lay_shared(s, rank_g, R, main && sessions > 1, count, true, use_draft, has_stq, main ? Vr : Vr1, &full_g);
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(rank_g, use_draft, has_stq));
+    sum += core::cuda_malloc_bytes((size_t) TpSync::kSlots * (size_t) R * (size_t) full_g.n_embd * 4);
+    if (main) {
+        int32_t* pick = nullptr;
+        float* lp = nullptr;
+        DraftState ds;
+        for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, full_g, count);
+    }
+    return sum;
+}
+
+bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head, int tp_rank) {
     R = rows;
     bool ok = true;
     auto a = [&](size_t bytes) -> void* {
@@ -109,7 +142,12 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq);
+    const bool is_tp = m.tp();
+    const Geometry& sg = is_tp ? m.rank_geo() : m.geo();
+    const bool use_draft = m.has_drafter() && tp_rank != 1;
+    const int64_t hraw_rows = (is_tp && tp_rank == 1) ? m.tp_vr1() : m.geo().vocab_rows();
+    lay_shared(*this, sg, R, main && m.sessions() > 1, a, head, use_draft, m.pack().has_stq, hraw_rows,
+               is_tp ? &m.geo() : nullptr);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -118,7 +156,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return false;
     }
     if (!main) return true;
-    if (!prompt.init(m, err)) return false;
+    if (!prompt.init(m, err, m.tp() ? 0 : -1)) return false;
     if (m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
         side = std::make_unique<Shared>();
         if (!side->init(m, kRows, false, err)) return false;
@@ -129,8 +167,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    tp_sync();
     graphs_.clear();
     split_graphs_.clear();
+    tp_graphs_.clear();
+    if (m_.tp()) {
+        const core::OnDevice on(m_.device_of(1));
+        for (cudaEvent_t e : tp_stage_ev_)
+            if (e) cudaEventDestroy(e);
+    }
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -149,23 +194,28 @@ bool Session::init(std::string& err) {
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
-    pooled_.resize((size_t) m_.cut().cards());
+    pooled_.resize((size_t) m_.num_cards());
+    if (m_.tp()) tp_caches_.assign((size_t) g_.n_layers, SegKv{});
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter()), err);
     if (!fixed) return false;
-    for (int card = 0; card < m_.cut().cards(); ++card) {
+    for (int card = 0; card < m_.num_cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        const int l0 = m_.tp() ? 0 : m_.cut().begin(card);
+        const int l1 = m_.tp() ? g_.n_layers : m_.cut().end(card);
+        const Geometry& cg = m_.tp() ? m_.rank_geo() : g_;
         {
             std::vector<uint64_t> full, ring;
-            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+            pool_cells(cg, m_.kv_type(), full, ring, ring_cap, l0, l1);
             if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
         size_t full_next = 0, ring_next = 0;
-        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
-            SegKv& c = caches_[(size_t) l];
+        std::vector<SegKv>& dst_caches = (m_.tp() && card == 1) ? tp_caches_ : caches_;
+        for (int l = l0; l < l1; ++l) {
+            SegKv& c = dst_caches[(size_t) l];
             if (g_.swa[(size_t) l]) {
                 c.cap = ring_cap;
                 c.k = ring_at[ring_next++];
@@ -217,6 +267,15 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (m_.tp()) {
+        if (ok && cudaMallocHost((void**) &tp_io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+        else if (ok) pinned_.push_back(tp_io_h_);
+        if (ok && ds_ && cudaMallocHost((void**) &tp_tree_h_, (size_t) kStage * kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+        else if (ok && ds_) pinned_.push_back(tp_tree_h_);
+        const core::OnDevice on(m_.device_of(1));
+        for (cudaEvent_t& e : tp_stage_ev_)
+            if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
@@ -230,7 +289,9 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
-    return !m_.cut().split() || split_init(err);
+    if (m_.cut().split()) return split_init(err);
+    if (m_.tp()) return tp_init(err);
+    return true;
 }
 
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err) {
