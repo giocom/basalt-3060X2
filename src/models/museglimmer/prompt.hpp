@@ -70,9 +70,10 @@ public:
     /// [TP=2] Embed tokens or picture rows into x_rows() and stage positions into pos_rows() (returns pos_rows()).
     const int32_t* embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     const int32_t* embed_rows(const float* rows_in, int rows, int64_t pos0, cudaStream_t st);
-    /// [TP=2] Run all layers on `rank` (0 or 1), calling `allreduce(rank, buf, rows, E, st, produce)` for O and Down.
+    /// [TP=2] Run all layers on `rank` (0 or 1), calling `allreduce(rank, buf, rows, E, st, use_att_send, produce, overlap_ag)`.
     void forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                    const std::function<void(int, float*, int, int, cudaStream_t,
+                    const std::function<void(int, float*, int, int, cudaStream_t, bool,
+                                             const std::function<void(int, int)>&,
                                              const std::function<void(int, int)>&)>& allreduce);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     int32_t* pos_rows() const;
@@ -80,8 +81,12 @@ public:
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
     float* qg_rows() const { return qg_; }     ///< dead scratch outside forward(), >= [kChunk][E] fp32
+    float* att_rows() const { return att_; }   ///< [TP=2] dead during FFN & next QKV
     float* attn_pool_f32() const { return qp_; }  ///< [TP=2] contiguous qp_+qg_+att_, dead during O/Down all-reduce
     size_t attn_pool_bytes() const { return attn_pool_bytes_; }
+    size_t qp_bytes() const { return qp_bytes_; }
+    size_t qg_bytes() const { return qg_bytes_; }
+    size_t att_bytes() const { return att_bytes_; }
     int model_embd() const;
     float* dacc_base() const { return dacc_base_; }
     void set_dacc(float* p) { dacc_ = p; }
@@ -119,6 +124,7 @@ private:
     cudaEvent_t cpos_staged_ = nullptr;                         // draft_commit's cpos_h_ copy done
     void* blas_ws_ = nullptr;
     size_t attn_pool_bytes_ = 0;                                // contiguous qp_ + qg_ + att_ bytes
+    size_t qp_bytes_ = 0, qg_bytes_ = 0, att_bytes_ = 0, a4_pool_bytes_ = 0;
     size_t draft_pool_bytes_ = 0;                               // bytes carved for draft buffers [wb_ .. end]
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]

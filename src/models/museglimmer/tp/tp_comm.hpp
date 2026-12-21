@@ -101,6 +101,19 @@ void tp_add_f32(float* inout, const float* peer, int64_t n_elems, void* stream);
 /// writes BF16 into `out_bf16[i]` AND writes the identical rounded BF16-as-FP32 value back to `inout[i]`.
 void tp_add_pack_bf16(float* inout, const float* peer, uint16_t* out_bf16, int64_t n_elems, void* stream);
 
+/// Packs FP32 partial into FP16 (10-bit mantissa, clamped) for half-bandwidth Reduce-Scatter / short All-Reduce.
+void tp_pack_f16(const float* in_f32, uint16_t* out_f16, int64_t n_elems, void* stream);
+
+/// Adds peer FP16 partial into local FP32 (in FP32), rounds once to FP16 for bit-symmetry,
+/// writes FP16 to `out_f16` AND identical rounded FP16-as-FP32 back to `inout_f32`.
+void tp_add_f16_pack_f16(float* inout_f32, const uint16_t* peer_f16, uint16_t* out_f16, int64_t n_elems, void* stream);
+
+/// Adds peer FP16 partial into local FP32 (rounded to FP16-as-FP32 for bit-symmetry across ranks).
+void tp_add_f16_to_f32(float* inout_f32, const uint16_t* peer_f16, int64_t n_elems, void* stream);
+
+/// Unpacks FP16 peer All-Gather result to FP32: out_f32[i] = float(in_f16[i]).
+void tp_unpack_f16_to_f32(const uint16_t* in_f16, float* out_f32, int64_t n_elems, void* stream);
+
 /// Prompt All-Gather unpack: widens BF16 `in_bf16[i]` to FP32 `out_f32[i]` (`n_elems` divisible by 4).
 void tp_unpack_bf16_to_f32(const uint16_t* in_bf16, float* out_f32, int64_t n_elems, void* stream);
 

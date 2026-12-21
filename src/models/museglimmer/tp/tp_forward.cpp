@@ -69,25 +69,41 @@ bool TpShared::init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::strin
     if (!tp_sync_alloc(sync, devs[0], devs[1], max_ar_elems, host_logits_elems, link, err)) return false;
 
     const size_t prompt_bytes = (size_t) kChunk * (size_t) E * sizeof(float);
-    const size_t half_f32 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(float) + 255u) & ~size_t(255u);
     const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
-    const size_t need_pipe = half_f32 + 2u * half_bf16;   // 26 + 13 + 13 = 52 MiB <= 66 MiB attn_pool
+    const size_t need_pool = std::max(prompt_bytes, 4u * half_bf16);
     PromptPath* ppaths[2] = {&sh0.prompt, &sh->prompt};
+    bf16_disjoint_ok = (link == TpLink::P2P);
     for (int r = 0; r < 2; ++r) {
         const core::OnDevice on(devs[r]);
         bool mem_ok = true;
         uint8_t* pool_base = nullptr;
-        if (ppaths[r]->attn_pool_bytes() >= std::max(prompt_bytes, need_pipe) && ppaths[r]->attn_pool_f32() != nullptr) {
+        if (ppaths[r]->attn_pool_bytes() >= need_pool && ppaths[r]->attn_pool_f32() != nullptr) {
             pool_base = reinterpret_cast<uint8_t*>(ppaths[r]->attn_pool_f32());
             prompt_recv_owned[r] = false;
         } else {
-            mem_ok = cudaMalloc(&pool_base, std::max(prompt_bytes, need_pipe)) == cudaSuccess;
+            mem_ok = cudaMalloc(&pool_base, need_pool) == cudaSuccess;
             prompt_recv_owned[r] = mem_ok;
+            bf16_disjoint_ok = false;
         }
         if (mem_ok) {
             prompt_recv[r] = reinterpret_cast<float*>(pool_base);
-            bf16_send[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32);
-            bf16_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32 + half_bf16);
+            if (!prompt_recv_owned[r] && ppaths[r]->qp_bytes() >= half_bf16 &&
+                ppaths[r]->att_bytes() >= half_bf16) {
+                // rs_recv & ag_recv never overlap in time (separated by prompt_ready barrier): both live in qp_ (16 MiB).
+                // send lives in att_ (16 MiB) for both O_proj (post-quantize) and FFN_down, leaving qg_ (34 MiB) 100% free!
+                uint16_t* qp_h = reinterpret_cast<uint16_t*>(ppaths[r]->attn_pool_f32());
+                uint16_t* att_h = reinterpret_cast<uint16_t*>(ppaths[r]->att_rows());
+                bf16_rs_recv[r] = qp_h;
+                bf16_ag_recv[r] = qp_h;
+                bf16_send_o[r] = att_h;
+                bf16_send_ffn[r] = att_h;
+            } else {
+                bf16_disjoint_ok = false;
+                bf16_rs_recv[r] = reinterpret_cast<uint16_t*>(pool_base);
+                bf16_ag_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_bf16);
+                bf16_send_o[r] = reinterpret_cast<uint16_t*>(pool_base + 2u * half_bf16);
+                bf16_send_ffn[r] = bf16_send_o[r];
+            }
         }
         if (!mem_ok ||
             cudaStreamCreateWithFlags(&copy_stream[r], cudaStreamNonBlocking) != cudaSuccess ||
@@ -122,15 +138,25 @@ bool TpShared::init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::strin
 
 void TpShared::refresh_prompt_ptrs(PromptPath& p0, PromptPath& p1) {
     const int E = p0.model_embd();
-    const size_t half_f32 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(float) + 255u) & ~size_t(255u);
     const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
     PromptPath* ppaths[2] = {&p0, &p1};
     for (int r = 0; r < 2; ++r) {
         if (!prompt_recv_owned[r] && ppaths[r]->attn_pool_f32() != nullptr) {
             uint8_t* pool_base = reinterpret_cast<uint8_t*>(ppaths[r]->attn_pool_f32());
             prompt_recv[r] = reinterpret_cast<float*>(pool_base);
-            bf16_send[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32);
-            bf16_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_f32 + half_bf16);
+            if (bf16_disjoint_ok) {
+                uint16_t* qp_h = reinterpret_cast<uint16_t*>(pool_base);
+                uint16_t* att_h = reinterpret_cast<uint16_t*>(ppaths[r]->att_rows());
+                bf16_rs_recv[r] = qp_h;
+                bf16_ag_recv[r] = qp_h;
+                bf16_send_o[r] = att_h;
+                bf16_send_ffn[r] = att_h;
+            } else {
+                bf16_rs_recv[r] = reinterpret_cast<uint16_t*>(pool_base);
+                bf16_ag_recv[r] = reinterpret_cast<uint16_t*>(pool_base + half_bf16);
+                bf16_send_o[r] = reinterpret_cast<uint16_t*>(pool_base + 2u * half_bf16);
+                bf16_send_ffn[r] = bf16_send_o[r];
+            }
         }
     }
 }
@@ -138,9 +164,23 @@ void TpShared::refresh_prompt_ptrs(PromptPath& p0, PromptPath& p1) {
 void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStream_t st) {
     const int peer = rank ^ 1;
     const int64_t n_elems = (int64_t) rows * E;
-    const size_t bytes = (size_t) n_elems * sizeof(float);
 
-    // Mark that this rank is finished with its attention pool (qp_/qg_/att_) and previous recv reads
+    // Fast FP16 half-bandwidth P2P All-Reduce for short coding-turn deltas (rows <= kChunk/2)
+    if (link == TpLink::P2P && rows <= kChunk / 2 && (n_elems & 3) == 0 && bf16_send_o[rank] && bf16_rs_recv[peer]) {
+        tp_pack_f16(inout, bf16_send_o[rank], n_elems, st);
+        cudaEventRecord(prompt_copied[rank], st);
+        bar.arrive_and_wait(rank);
+        cudaStreamWaitEvent(st, prompt_copied[peer], 0);
+        cudaMemcpyPeerAsync(bf16_rs_recv[peer], devs[peer], bf16_send_o[rank], devs[rank],
+                            (size_t) n_elems * sizeof(uint16_t), st);
+        cudaEventRecord(prompt_ready[rank], st);
+        bar.arrive_and_wait(rank);
+        cudaStreamWaitEvent(st, prompt_ready[peer], 0);
+        tp_add_f16_to_f32(inout, bf16_rs_recv[rank], n_elems, st);
+        return;
+    }
+
+    const size_t bytes = (size_t) n_elems * sizeof(float);
     cudaEventRecord(prompt_copied[rank], st);
     bar.arrive_and_wait(rank);
     cudaStreamWaitEvent(st, prompt_copied[peer], 0);
@@ -151,8 +191,6 @@ void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStr
         cudaMemcpyAsync(host_prompt[rank], inout, bytes, cudaMemcpyDeviceToHost, st);
     }
     cudaEventRecord(prompt_ready[rank], st);
-
-    // Barrier B: both ranks have recorded prompt_ready[rank]
     bar.arrive_and_wait(rank);
 
     cudaStreamWaitEvent(st, prompt_ready[peer], 0);
@@ -162,15 +200,17 @@ void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStr
     tp_add_f32(inout, prompt_recv[rank], n_elems, st);
 }
 
-void TpShared::prompt_pipelined_ar(int rank, float* inout, int rows, int E, cudaStream_t st,
-                                   const std::function<void(int r0, int nr)>& produce) {
+void TpShared::prompt_pipelined_ar(int rank, float* inout, int rows, int E, cudaStream_t st, bool use_att_send,
+                                   const std::function<void(int r0, int nr)>& produce,
+                                   const std::function<void(int offB, int rowsB)>& overlap_ag) {
     if (link != TpLink::P2P || rows < 512) {
         produce(0, rows);
         prompt_allreduce(rank, inout, rows, E, st);
+        if (overlap_ag) overlap_ag(0, rows);
         return;
     }
     const int peer = rank ^ 1;
-    const int r_mid = rows / 2;   // <= kChunk/2 (1024); both halves fit in 26 MiB FP32 / 13 MiB BF16 buffers
+    const int r_mid = (rows / 2) & ~3;   // multiple of 4 for INT8 IMMA alignment, <= kChunk/2 (1024)
     const int r0_n = r_mid;
     const int r1_n = rows - r_mid;
     // Half A is what this rank sends to peer; Half B is what this rank owns & sums locally
@@ -178,41 +218,47 @@ void TpShared::prompt_pipelined_ar(int rank, float* inout, int rows, int E, cuda
     const int rowsA = (rank == 0) ? r1_n : r0_n;
     const int offB = (rank == 0) ? 0 : r_mid;
     const int rowsB = (rank == 0) ? r0_n : r1_n;
+    uint16_t* my_send = use_att_send ? bf16_send_ffn[rank] : bf16_send_o[rank];
 
-    // 1. Signal that this rank's qp_+qg_ (prompt_recv[rank]) is dead & safe for peer to overwrite
+    // 1. Signal that this rank's qp_ (bf16_rs_recv[rank]) is dead & safe for peer to overwrite
     cudaEventRecord(prompt_copied[rank], st);
     bar.arrive_and_wait(rank);
 
-    // 2. Compute Half A -> immediately launch FP32 Reduce-Scatter on dedicated copy_stream
+    // 2. Compute Half A -> pack FP16 (13.6 MB, 10-bit mantissa) -> launch RS on dedicated copy_stream
     produce(offA, rowsA);
+    tp_pack_f16(inout + (size_t) offA * E, my_send, (int64_t) rowsA * E, st);
     cudaEventRecord(rs_compute_done[rank], st);
     cudaStreamWaitEvent(copy_stream[rank], rs_compute_done[rank], 0);
     cudaStreamWaitEvent(copy_stream[rank], prompt_copied[peer], 0);
-    cudaMemcpyPeerAsync(prompt_recv[peer], devs[peer], inout + (size_t) offA * E, devs[rank],
-                        (size_t) rowsA * (size_t) E * sizeof(float), copy_stream[rank]);
+    cudaMemcpyPeerAsync(bf16_rs_recv[peer], devs[peer], my_send, devs[rank],
+                        (size_t) rowsA * (size_t) E * sizeof(uint16_t), copy_stream[rank]);
     cudaEventRecord(rs_copy_done[rank], copy_stream[rank]);
 
-    // 3. Overlap Half B compute while copy_stream transfers Half A over PCIe!
+    // 3. Overlap Half B compute while copy_stream transfers Half A FP16 over PCIe!
     produce(offB, rowsB);
     bar.arrive_and_wait(rank);
 
-    // 4. Wait for peer's Half B partial -> FP32 sum + BF16 pack (writes rounded BF16-as-FP32 to inout[offB] for bit-symmetry)
+    // 4. Wait for peer's Half B FP16 partial + our RS send completion -> FP32 sum + FP16 pack into my_send
     cudaStreamWaitEvent(st, rs_copy_done[peer], 0);
-    tp_add_pack_bf16(inout + (size_t) offB * E, prompt_recv[rank], bf16_send[rank], (int64_t) rowsB * E, st);
+    cudaStreamWaitEvent(st, rs_copy_done[rank], 0);
+    tp_add_f16_pack_f16(inout + (size_t) offB * E, bf16_rs_recv[rank], my_send, (int64_t) rowsB * E, st);
 
-    // 5. Signal that Half B is done (att_ is 100% dead) -> BF16 All-Gather (13.6 MB)
+    // 5. Launch FP16 All-Gather (13.6 MB) on dedicated copy_stream AND overlap Half B next-stage compute on `st`!
     cudaEventRecord(prompt_ready[rank], st);
     bar.arrive_and_wait(rank);
-    cudaStreamWaitEvent(st, prompt_ready[peer], 0);
-    cudaMemcpyPeerAsync(bf16_recv[peer], devs[peer], bf16_send[rank], devs[rank],
-                        (size_t) rowsB * (size_t) E * sizeof(uint16_t), st);
-    cudaEventRecord(ag_ready[rank], st);
+    cudaStreamWaitEvent(copy_stream[rank], prompt_ready[rank], 0);
+    cudaStreamWaitEvent(copy_stream[rank], prompt_ready[peer], 0);
+    cudaMemcpyPeerAsync(bf16_ag_recv[peer], devs[peer], my_send, devs[rank],
+                        (size_t) rowsB * (size_t) E * sizeof(uint16_t), copy_stream[rank]);
+    cudaEventRecord(ag_ready[rank], copy_stream[rank]);
+
+    if (overlap_ag) overlap_ag(offB, rowsB);
     bar.arrive_and_wait(rank);
 
-    // 6. Wait for peer's BF16 All-Gather (and our own RS send to finish reading offA) -> unpack to FP32
+    // 6. Wait for peer's FP16 All-Gather (and our own AG send to free my_send) -> unpack Half A to FP32
     cudaStreamWaitEvent(st, ag_ready[peer], 0);
-    cudaStreamWaitEvent(st, rs_copy_done[rank], 0);
-    tp_unpack_bf16_to_f32(bf16_recv[rank], inout + (size_t) offA * E, (int64_t) rowsA * E, st);
+    cudaStreamWaitEvent(st, ag_ready[rank], 0);
+    tp_unpack_f16_to_f32(bf16_ag_recv[rank], inout + (size_t) offA * E, (int64_t) rowsA * E, st);
 }
 
 bool Session::tp_init(std::string& err) {
@@ -451,9 +497,10 @@ void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int6
 
     // Step 2: Run all 52 layers in lockstep across both GPUs using 2 host threads (zero host-device sync inside loop!)
     std::exception_ptr e0, e1;
-    auto ar_cb = [&](int rank, float* inout, int rows, int width, cudaStream_t st,
-                     const std::function<void(int, int)>& produce) {
-        tp.prompt_pipelined_ar(rank, inout, rows, width, st, produce);
+    auto ar_cb = [&](int rank, float* inout, int rows, int width, cudaStream_t st, bool use_att_send,
+                     const std::function<void(int, int)>& produce,
+                     const std::function<void(int, int)>& overlap_ag) {
+        tp.prompt_pipelined_ar(rank, inout, rows, width, st, use_att_send, produce, overlap_ag);
     };
 
     tp.bar.reset_abort();

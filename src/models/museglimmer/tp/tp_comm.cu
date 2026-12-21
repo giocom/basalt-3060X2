@@ -841,6 +841,84 @@ void tp_add_pack_bf16(float* inout, const float* peer, uint16_t* out_bf16, int64
         reinterpret_cast<uint2*>(out_bf16), n4);
 }
 
+__device__ __forceinline__ float clamp_f16(float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); }
+
+__global__ void tp_pack_f16_kernel(const float4* __restrict__ in_f32, uint2* __restrict__ out_f16, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 a = in_f32[i];
+        const __half2 h0 = __floats2half2_rn(clamp_f16(a.x), clamp_f16(a.y));
+        const __half2 h1 = __floats2half2_rn(clamp_f16(a.z), clamp_f16(a.w));
+        uint2 pk;
+        pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+        pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+        out_f16[i] = pk;
+    }
+}
+
+template <bool WRITE_OUT>
+__global__ void tp_add_f16_kernel(float4* __restrict__ inout, const uint2* __restrict__ peer_f16,
+                                  uint2* __restrict__ out_f16, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 a = inout[i];
+        const uint2 p = peer_f16[i];
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&p.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&p.y));
+        const __half2 h0 = __floats2half2_rn(clamp_f16(a.x + p0.x), clamp_f16(a.y + p0.y));
+        const __half2 h1 = __floats2half2_rn(clamp_f16(a.z + p1.x), clamp_f16(a.w + p1.y));
+        if constexpr (WRITE_OUT) {
+            uint2 pk;
+            pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+            pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+            out_f16[i] = pk;
+        }
+        const float2 r0 = __half22float2(h0);
+        const float2 r1 = __half22float2(h1);
+        inout[i] = make_float4(r0.x, r0.y, r1.x, r1.y);
+    }
+}
+
+__global__ void tp_unpack_f16_to_f32_kernel(const uint2* __restrict__ in_f16, float4* __restrict__ out_f32, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const uint2 pk = in_f16[i];
+        const float2 r0 = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+        const float2 r1 = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+        out_f32[i] = make_float4(r0.x, r0.y, r1.x, r1.y);
+    }
+}
+
+void tp_pack_f16(const float* in_f32, uint16_t* out_f16, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_pack_f16_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(in_f32), reinterpret_cast<uint2*>(out_f16), n4);
+}
+
+void tp_add_f16_pack_f16(float* inout_f32, const uint16_t* peer_f16, uint16_t* out_f16, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_add_f16_kernel<true><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<float4*>(inout_f32), reinterpret_cast<const uint2*>(peer_f16),
+        reinterpret_cast<uint2*>(out_f16), n4);
+}
+
+void tp_add_f16_to_f32(float* inout_f32, const uint16_t* peer_f16, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_add_f16_kernel<false><<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<float4*>(inout_f32), reinterpret_cast<const uint2*>(peer_f16), nullptr, n4);
+}
+
+void tp_unpack_f16_to_f32(const uint16_t* in_f16, float* out_f32, int64_t n_elems, void* stream) {
+    if (n_elems <= 0) return;
+    const int64_t n4 = n_elems >> 2;
+    const int blocks = (int) std::min<int64_t>(256, (n4 + 255) / 256);
+    tp_unpack_f16_to_f32_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint2*>(in_f16), reinterpret_cast<float4*>(out_f32), n4);
+}
+
 void tp_unpack_bf16_to_f32(const uint16_t* in_bf16, float* out_f32, int64_t n_elems, void* stream) {
     if (n_elems <= 0) return;
     const int64_t n4 = n_elems >> 2;
