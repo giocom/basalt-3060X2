@@ -1,5 +1,5 @@
 // src/models/museglimmer/kernels/tp_comm.cu - 2-GPU Tensor-Parallel communication kernels for Muse Glimmer.
-#include "basalt/models/museglimmer/tp_comm.hpp"
+#include "models/museglimmer/tp/tp_comm.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"

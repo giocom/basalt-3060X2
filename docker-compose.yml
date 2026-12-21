@@ -7,7 +7,7 @@ services:
         CUDA_TAG: "13.0.3"
         CUDA_ARCH: "86"
         BASALT_MODELS: "all"
-    image: basalt:sm86
+    image: ${BASALT_IMAGE:-basalt:sm86}
     container_name: ${CONTAINER_NAME:-basalt}
     restart: unless-stopped
     ipc: host

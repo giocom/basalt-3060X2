@@ -5,7 +5,7 @@
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
-#include "basalt/models/museglimmer/tp_comm.hpp"
+#include "models/museglimmer/tp/tp_comm.hpp"
 #include "models/museglimmer/pack.hpp"
 
 #include <cuda_runtime.h>

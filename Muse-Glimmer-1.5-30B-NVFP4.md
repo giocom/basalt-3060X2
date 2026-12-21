@@ -44,9 +44,9 @@
 - **`src/prefill/fp4_dense.cu`**: 대형 배치(`tokens >= 128`) 스트립 분할(`<=160 MiB`, OOM 시 자동 폴백) `NVFP4→FP16` + `cuBLAS FP16→FP32` + 퓨전 에필로그 (`42.2 TFLOP/s`, 실측 프리필 +13.2%).
 
 ### 2.4 3차 최적화 — `TP=2` 텐서 병렬 (`--gpu-mode tensor`, `sm86-muse-tp2`)
-- **`include/basalt/models/museglimmer/tp_comm.hpp`, `src/models/museglimmer/kernels/tp_comm.cu`**:
+- **`src/models/museglimmer/tp/tp_comm.{hpp,cu}`**:
   - 4-슬롯 링 버퍼 + `st.release.sys` / `ld.acquire.sys` 단조 에폭 기반 **제로-도어벨 CUDA 그래프 안전 P2P FP32 All-Reduce / Broadcast / 분산 LM 헤드 gather** 구현 (P2P 불가 시 mapped pinned host 자동 폴백).
-- **`src/models/museglimmer/tp.{hpp,cpp}`, `tp_forward.cpp`, `batch_draft.cpp`**:
+- **`src/models/museglimmer/tp/{tp.hpp,tp.cpp,tp_forward.cpp}`, `tp.cmake`, `batch_draft.cpp`**:
   - **무손실 원형 NVFP4 샤딩**: `qgkv` / `gate` / `up` / `head`는 128행 경계 비동기 직접 DMA 로드, `o` / `down`은 64열 512B 스케일 타일 경계 무손실 분할 (디퀀트·재양자화 없음).
   - **양방향 병렬 CUDA 그래프 디코드 + 분산 DFlash-2 헤드**: GPU 0/1이 52레이어와 출력 헤드(본체 + 드래프터 모두)를 동시 실행하며, 전 5개 탭이 GPU 0에 상주해 탭 P2P 복사 0회 + **DFlash-2 트리 스페큘레이션**까지 자동 활성.
   - **락스텝 2-스레드 P2P DMA 프리필**: 두 GPU가 모든 청크를 파이프라인 버블 없이 50/50 병렬 연산하며, `PromptPath` 어텐션 풀(`qp_+qg_+att_`) 에일리어싱으로 카드당 `52 MiB` 추가 절감.

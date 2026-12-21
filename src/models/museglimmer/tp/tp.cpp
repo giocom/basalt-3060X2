@@ -1,5 +1,5 @@
 // src/models/museglimmer/tp.cpp - 2-GPU Tensor-Parallel (TP=2) model loading, memory fit, and memory planning.
-#include "models/museglimmer/tp.hpp"
+#include "models/museglimmer/tp/tp.hpp"
 
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"

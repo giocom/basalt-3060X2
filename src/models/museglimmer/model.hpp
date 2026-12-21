@@ -13,7 +13,7 @@
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
-#include "models/museglimmer/tp.hpp"
+#include "models/museglimmer/tp/tp.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdint>
