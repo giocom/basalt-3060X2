@@ -16,6 +16,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/model/cvec_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
@@ -121,7 +122,8 @@ struct LoadRequest {
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
-    RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
+    RouteFlags route;
+    CvecFlags cvec;                   ///< --control-vector*, --cvec-* (basalt/model/cvec_flags.hpp)                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)

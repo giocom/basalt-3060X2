@@ -345,8 +345,24 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         c.act_out = x.act_h;
         wg::gemm(c, x.act, rows, x.ws, st);
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
-        if (use_fused) {
-            const bool has_next = (l + 1 < rg.n_layers);
+        const bool has_next = (l + 1 < rg.n_layers);
+        const bool steer = m_.cvec().covers(l);
+        if (steer) {
+            if (use_fused) {
+                tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps, nullptr, 0.0f, nullptr, nullptr, rows, E, sy, st);
+            } else {
+                tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
+                FfnEnd fe;
+                fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                ffn_end(fe, rows, E, st);
+            }
+            m_.cvec().apply(x.x, l, rows, E, st);
+            if (has_next) {
+                wg::norm_pack(x.x, m_.layer(l + 1, rank).attn_norm, rg.rms_eps, E, rows, x.act, nullptr, st);
+            } else {
+                wg::norm_pack(x.x, m_.output_norm(rank), rg.rms_eps, E, rows, x.act, x.xn, st);
+            }
+        } else if (use_fused) {
             tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps,
                               has_next ? m_.layer(l + 1, rank).attn_norm : m_.output_norm(rank), rg.rms_eps,
                               has_next ? x.act : nullptr, has_next ? nullptr : x.xn,
@@ -355,7 +371,7 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
             tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
             FfnEnd fe;
             fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
-            if (l + 1 < rg.n_layers) {
+            if (has_next) {
                 fe.next_w = m_.layer(l + 1, rank).attn_norm, fe.act = x.act;
             } else {
                 fe.next_w = m_.output_norm(rank), fe.xn = x.xn;

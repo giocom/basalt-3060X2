@@ -89,6 +89,7 @@ public:
     bool init(std::string& err);
     // session_decode.cpp
     model::Result decode_window(const model::DecodeRequest& r) override;
+    void set_control_vector(bool on) override { m_.cvec().set_enabled(on); }
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);

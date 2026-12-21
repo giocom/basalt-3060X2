@@ -278,11 +278,11 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | Flash-Next and Muse-Glimmer. A vector at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next and Muse-Glimmer. Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next and Muse-Glimmer. Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next and Muse-Glimmer. `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next and Muse-Glimmer. Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 

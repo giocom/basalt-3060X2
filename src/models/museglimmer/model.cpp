@@ -463,6 +463,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     load_dev_ = device_;
 
+    if (!req.cvec.files.empty()) {
+        std::vector<int> cvec_devs;
+        cvec_devs.reserve((size_t) num_cards());
+        for (int c = 0; c < num_cards(); ++c) cvec_devs.push_back(device_of(c));
+        if (!cvec_.load(req.cvec, g.n_layers, g.n_embd, cvec_devs, err)) return fail(err);
+    }
+
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
     // region stays free beside the caches

@@ -432,11 +432,17 @@ tp_allreduce_norm_kernel(const float* __restrict__ in_local, float* __restrict__
             xv[j].z = fmaf(a[j].z * inv1, wp[j].z, xv[j].z);
             xv[j].w = fmaf(a[j].w * inv1, wp[j].w, xv[j].w);
             x4[i] = xv[j];
-            ss2 = fmaf(xv[j].x, xv[j].x, ss2);
-            ss2 = fmaf(xv[j].y, xv[j].y, ss2);
-            ss2 = fmaf(xv[j].z, xv[j].z, ss2);
-            ss2 = fmaf(xv[j].w, xv[j].w, ss2);
+            if (w_next) {
+                ss2 = fmaf(xv[j].x, xv[j].x, ss2);
+                ss2 = fmaf(xv[j].y, xv[j].y, ss2);
+                ss2 = fmaf(xv[j].z, xv[j].z, ss2);
+                ss2 = fmaf(xv[j].w, xv[j].w, ss2);
+            }
         }
+    }
+    if (!w_next) {
+        basalt::kernels::pdl_launch_dependents();
+        return;
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);

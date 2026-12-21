@@ -3,6 +3,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -327,8 +328,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+        const bool steer = m.cvec().covers(l);
+        if (next_stq && !steer) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
+        if (steer) {
+            m.cvec().apply(x_, l, rows, E, st);
+            if (next_stq) bk::rms_norm_rows(x_, m.layer(l + 1).attn_norm, tmp_, rows, E, g.rms_eps, st);
+        }
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
@@ -450,6 +456,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                     fe.x = x_ + (size_t) ob * E, fe.mlp = mlp_ + (size_t) ob * E;
                     fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                     ffn_end(fe, nb, E, st);
+                    if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) ob * E, l, nb, E, st);
                     if (l + 1 < rg.n_layers) {
                         const LayerWeights& wn = m.layer(l + 1, rank);
                         fp4d::rms_norm_quantize_i8(x_ + (size_t) ob * E, wn.attn_norm, rg.rms_eps, nb, E,
@@ -468,6 +475,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                 fe.x = x_ + (size_t) offA * E, fe.mlp = mlp_ + (size_t) offA * E;
                 fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                 ffn_end(fe, rowsA, E, st);
+                if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) offA * E, l, rowsA, E, st);
             }
             if (l + 1 < rg.n_layers) {
                 const LayerWeights& wn = m.layer(l + 1, rank);
@@ -517,6 +525,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
         ffn_end(fe, rows, E, st);
+        if (m.cvec().covers(l)) m.cvec().apply(x_, l, rows, E, st);
         if (l + 1 < rg.n_layers)
             fp4d::rms_norm_quantize(x_, m.layer(l + 1, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
         if (rank == 0) {

@@ -199,12 +199,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        const bool steer = m_.cvec().covers(l);
+        if (steer) {
+            ffn_end(fe, rows, E, st);
+            m_.cvec().apply(x.x, l, rows, E, st);
+            if (l + 1 < g_.n_layers) {
+                wg::norm_pack(x.x, m_.layer(l + 1).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+            } else {
+                wg::norm_pack(x.x, m_.output_norm(), g_.rms_eps, E, rows, x.act, x.xn, st);
+            }
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

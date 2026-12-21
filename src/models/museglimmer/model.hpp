@@ -11,6 +11,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
+#include "models/museglimmer/cvec.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/tp/tp.hpp"
@@ -117,6 +118,9 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// Control vector (loaded when --control-vector* is given; empty otherwise).
+    const Cvec& cvec() const { return cvec_; }
+    Cvec& cvec() { return cvec_; }
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
@@ -190,6 +194,7 @@ private:
     float* tp_output_norm_[2] = {nullptr, nullptr};
     uint64_t tp_weight_bytes_[2] = {0, 0};
     void* embd_host_ = nullptr;              ///< [TP=2] mapped pinned Host RAM token_embd.weight
+    Cvec cvec_;
 };
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
