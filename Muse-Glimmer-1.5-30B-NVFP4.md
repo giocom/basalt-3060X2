@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B-NVFP4 — 2× RTX 3060 12GB (`sm_86`) 포팅 및 최적화 리포트
 
-> **기준 베이스**: `upstream/main` (`v0.10.0+`, `208b5b203`) + `basalt-3060X2` `sm_86` 오버레이 (`main` / `sm86-muse-tp2`)
+> **기준 베이스**: `upstream/main` (`v0.10.0+`, `208b5b203`) + `basalt-3060X2` `sm_86` 오버레이 (`main`, `basalt:sm86` 단일 이미지)
 > **최종 검증일**: 2026-12-21
 
 ---
@@ -14,7 +14,7 @@
 | **CUDA / Driver** | CUDA 13.0.88 / Driver 615.71.09 |
 | **모델 팩** | `Muse-Glimmer-1.5-30B-NVFP4.basalt` (`17.98 GiB`, Dense 30B, 52레이어, `n_embd=6656`, `n_ff=19968`) |
 | **드래프터 / 비전** | DFlash-2 5레이어 (`1.74 GiB`, `spec=16`, 자동 활성) + ViT-G/14 (`1.61 GiB`, `--vision dynamic` RAM 스테이징) |
-| **권장 실행 모드** | **TP=2 권장** (`BASALT_IMAGE=basalt:sm86-muse-tp2`, `GPU_MODE=tensor`) / Split 폴백 (`BASALT_IMAGE=basalt:sm86`, `GPU_MODE=split`) |
+| **권장 실행 모드** | **TP=2 권장** (`GPU_MODE=tensor`) / Split 폴백 (`GPU_MODE=split`) — 단일 이미지 `basalt:sm86` 통합 지원 |
 | **권장 실행 옵션** | `--gpu 0,1 --gpu-mode tensor --kv int8 --max-context 262144 --vram-reserve-mib 300 --vision dynamic` |
 
 ### 기동 시 메모리 배치 (로드 시간 `~6s`, 100% VRAM 상주)
@@ -60,9 +60,9 @@
 
 ---
 
-## 3. 고성능 `TP=2` (`--gpu-mode tensor`) 전용 브랜치 (`sm86-muse-tp2`)
+## 3. 고성능 `TP=2` (`--gpu-mode tensor`) 최적화 내역 (`main` 통합)
 
-업스트림(`jesdga95/basalt`) 병합 충돌을 최소화하기 위해 `TP=2` 텐서 병렬 구현은 별도 브랜치(`sm86-muse-tp2`)와 전용 도커 이미지(`basalt:sm86-muse-tp2`)로 분리 관리하며, 핵심 TP 코드는 `src/models/museglimmer/tp/` 및 `tp.cmake`에 격리되어 있습니다.
+업스트림(`jesdga95/basalt`) 병합 충돌을 최소화하기 위해 `TP=2` 핵심 텐서 병렬 코드는 `src/models/museglimmer/tp/` 및 `tp.cmake`에 격리되어 있으며, `sm86-muse-tp2` 브랜치에서 검증을 마친 뒤 `main` (`basalt:sm86` 단일 이미지)으로 통합되었습니다.
 
 ### 3.1 TP=2 v1 — 2-GPU 텐서 병렬 및 분산 DFlash-2 헤드 (`7a465f5c3`, `ffbb77fd9`)
 - 52개 전 층의 Attention (`32Q/2KV → 16Q/1KV` 헤드/카드) + FFN (`19968 → 9984`/카드) + LM Head (`101120 + 100992` 행/카드) 50/50 샤딩으로 실효 메모리 대역폭 **2배(`360 → 720 GB/s`)** 확장.
@@ -135,11 +135,10 @@ docker compose --env-file .env-museglimmer30b up -d
 
 ### 주요 `.env-museglimmer30b` 옵션
 ```env
-BASALT_IMAGE=basalt:sm86-muse-tp2   # TP=2 전용 이미지 (GPU_MODE=split 시 basalt:sm86)
 MODEL=Muse-Glimmer-1.5-30B-NVFP4
 MODEL_ALIAS=muse-glimmer-1.5-30b
 GPUS=0,1
-GPU_MODE=tensor                     # tensor(TP=2 권장) | split
+GPU_MODE=tensor                     # tensor(TP=2 권장) | split (기본 이미지 basalt:sm86 통합)
 MAX_LEN=262144
 PARALLEL=1
 KV_CACHE=int8
