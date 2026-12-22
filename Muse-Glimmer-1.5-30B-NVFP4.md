@@ -95,6 +95,11 @@
 - `docker-compose.yml`에서 `REFUSAL=ON|OFF` (+ `REFUSAL_SCALE`, `REFUSAL_VECTOR`, `REFUSAL_LAYER_RANGE`) 자동 매핑:
   - `REFUSAL=ON` 기본값: `/data/control-vectors/Muse-Glimmer-1.5-30B-refusal-direction.gguf:1.0`, `cvec-mode=project`, `cvec-dir=per-layer`, `layer-range=[1, 51]`.
 
+### 3.7 `sm_86` 48 KiB 이중 버퍼 FlashAttention (`attn_prompt.cu`, `feat/sm86-flash-attn-f16`)
+- **`sm_86` 2배율 `mma.f16.f16` PV (4-way `dt` ILP) + FP32 `QK^T` / FP32 외부 누산**: `sm_86`의 2배율 Tensor Core (`102 TFLOP/s`)를 `PV`에 적용하면서 `QK^T`와 타일 간 누산은 FP32로 유지해 패리티(`rel rms 0.00030~0.00041`) 100% 통과.
+- **48 KiB SMEM 절벽 회피 (`<= 48 KiB` 3-슬롯 `F16` / `34 KiB` `I8` 단일 파트 `cp.async` 링)**: `sm_86`에서 SMEM > 48 KiB 초과 시 발생하는 2× 성능 급락을 회피하면서 글로벌 레이어 `kKeys=64`, SWA `kKeys=48`, 8-warp 균형 스케줄링으로 **커널 단독 1.40~1.89× 가속**(`I8 Global 64K`: `66.2 → 41.0 ms`, `F16 Global 32K`: `33.8 → 17.8 ms`).
+- **실측 엔드투엔드 TP=2 프리필 (`kv=int8`)**: **`16K: 1,774.4 t/s` (`9.23 s`) · `32K: 1,674.6 t/s` (`19.57 s`, 94.4% 유지) · `64K: 1,508.6 t/s` (`43.44 s`, 85.0% 유지)**.
+
 ---
 
 ## 4. 단계별 벤치마크 종합 (`basalt-bench` & 실서버)
@@ -103,7 +108,7 @@
 
 | 테스트 | 초기 포팅 (`5dc2ba17a`, split) | Split 최종 (`f380eb4d4`) | TP=2 v1 (`7a465f5c3`) | TP=2 v3 (`2e0d84e6c`) | **TP=2 v4 최종 (`e3887a301`)** | 초기 대비 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`pp16384` (프리필)** | 287 t/s | 853 t/s | 881 t/s | 1,383 t/s | **1,646 t/s** *(실서버 13.5K: **1,711 t/s**, 피크 **1,751 t/s**)* | **5.74× ~ 6.10×** |
+| **`pp16384` (프리필)** | 287 t/s | 853 t/s | 881 t/s | 1,383 t/s | **1,774 t/s** *(`32K`: **1,675 t/s**, `64K`: **1,509 t/s**)* | **6.18×** |
 | **`tg conv` (대화)** | 18.7 t/s | 50.5 t/s | 67.6 t/s | 67.6 t/s | **~68 t/s** | **3.6×** |
 | **`tg struct` (코드/구조)** | 40.1 t/s | 169.8 t/s | 264.7 t/s | 265 t/s | **266 t/s** *(acc 97.4%)* | **6.63×** |
 | **`tg prose` (산문)** | 6.2 t/s *(조기종료)* | 37.2 t/s | 53.2 t/s | 53.2 t/s | **~53 t/s** | **8.5×** |

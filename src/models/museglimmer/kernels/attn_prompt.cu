@@ -42,6 +42,23 @@ __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsig
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if BASALT_CUDA_CC < 90
+// sm_86 runs mma.f16.f16 at 2x the throughput of mma.f32.f16 (102 vs 51 TFLOP/s on RTX 3060/3090).
+__device__ __forceinline__ void mma_f16(unsigned (&c)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void cp_async_16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(su32(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+#endif
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -119,7 +136,11 @@ struct PromptArgs {
     int big, small, split;
 };
 
+#if BASALT_CUDA_CC >= 90
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3)
+#else
+constexpr int kConsumers = 8;   // sm_86: 8 warps/block (256 threads = 2 warps/scheduler, 8 positions/block)
+#endif
 
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3)
 template <int KF, int kKeys, int kStages, int kRawStages>
@@ -130,12 +151,22 @@ struct Cfg {
 #else
     static constexpr int kThreads = kConsumers * 32;
 #endif
+#if BASALT_CUDA_CC >= 90
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
+#else
+    static constexpr int kStage = kKeys * HD * 2;       // sm_86: single-matrix (K or V) slot to stay <= 48 KiB SMEM
+#endif
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
     static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
+#if BASALT_CUDA_CC >= 90
     static constexpr int kRawCodes = 2 * kKeys * kRowB;
     static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
+#else
+    // sm_86: single-matrix (K or V) raw stage -> kKeys=64 takes 16 KiB kt + 2x9 KiB raw = 34 KiB <= 48 KiB!
+    static constexpr int kRawCodes = kKeys * kRowB;
+    static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? kKeys * 16 : 0);
+#endif
     static constexpr int kRawAt = kStages * kStage;
     static constexpr int kBarAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
 #if BASALT_CUDA_CC >= 90
@@ -436,6 +467,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const int kmax = (int) a.pos0 + last, kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
     const SegKv cache = a.kv;
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
+    const int n_tiles = t1 - t0 + 1;
     const int cap = (int) cache.cap, kbase = kmin - kmin % cap;
     const int64_t cells = cache.cap < a.pos0 + rows ? cache.cap : a.pos0 + rows;
     const auto cell0 = [&](int tile) {
@@ -471,11 +503,12 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     }
 
-    const auto convert = [&](const uint8_t* raw, __half* kt, int x0, int step) {
-        constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
+    const auto convert_part = [&](const uint8_t* raw, __half* dst) {
+        constexpr int per_row = HD / 8, n = kKeys * per_row;
 #pragma unroll 2
-        for (int x = x0; x < n; x += step) {
-            const int row = x / per_row, c = x - row * per_row;
+        for (int x = tid; x < n; x += C::kThreads) {
+            const int rr = x / per_row, c = x - rr * per_row;
+            const int row = rr;
             uint4 out;
             if constexpr (KF == (int) KvType::N4) {
                 out = kv4_decode8(*reinterpret_cast<const uint32_t*>(raw + row * C::kRowB + 4 * c),
@@ -506,16 +539,15 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 }
                 out = make_uint4(q[0], q[1], q[2], q[3]);
             }
-            const int part = row >= kKeys, rr = row - part * kKeys;
-            *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
+            *reinterpret_cast<uint4*>(dst + sw<kKeys>(rr, 8 * c)) = out;
         }
     };
 
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb)
+        for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
-            for (int ks = 0; ks < KS; ++ks) {
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
                 unsigned b0, b1, b2, b3;
                 ldsm4(b0, b1, b2, b3,
                       Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
@@ -525,109 +557,167 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     };
 
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
-        float p[2][NK][2];
+        unsigned pa[kKeys / 16][4];
+        float corr[2];
+        const int tile_k0 = tile * kKeys;
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
+            const bool full_tile = (tile_k0 >= rlo[e]) && (tile_k0 + kKeys - 1 <= rhi[e]);
             float v[NK][2], mx = -INFINITY;
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
-                    v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
-                    mx = fmaxf(mx, v[nt][c]);
+            for (int nt = 0; nt < NK; ++nt) {
+                const float s0 = s[nt][2 * e] * kLog2e;
+                const float s1 = s[nt][2 * e + 1] * kLog2e;
+                if (full_tile) {
+                    v[nt][0] = s0;
+                    v[nt][1] = s1;
+                    mx = fmaxf(mx, fmaxf(s0, s1));
+                } else {
+                    const int k0 = tile_k0 + nt * 8 + 2 * t;
+                    v[nt][0] = (k0 >= rlo[e] && k0 <= rhi[e]) ? s0 : -INFINITY;
+                    v[nt][1] = (k0 + 1 >= rlo[e] && k0 + 1 <= rhi[e]) ? s1 : -INFINITY;
+                    mx = fmaxf(mx, fmaxf(v[nt][0], v[nt][1]));
                 }
+            }
             mx = qmax(mx);
             const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            corr[e] = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
-            for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
-                    sum += p[e][nt][c];
-                }
-            l[e] = l[e] * corr + sum;
-            m[e] = mn;
-#pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                const float p0 = v[2 * kb][0] == -INFINITY ? 0.f : ex2(v[2 * kb][0] - mn);
+                const float p1 = v[2 * kb][1] == -INFINITY ? 0.f : ex2(v[2 * kb][1] - mn);
+                const float p2 = v[2 * kb + 1][0] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][0] - mn);
+                const float p3 = v[2 * kb + 1][1] == -INFINITY ? 0.f : ex2(v[2 * kb + 1][1] - mn);
+                sum += (p0 + p1) + (p2 + p3);
+                pa[kb][e] = h2(p0, p1);
+                pa[kb][2 + e] = h2(p2, p3);
             }
+            l[e] = l[e] * corr[e] + sum;
+            m[e] = mn;
         }
+        // Per-tile PV in 2x-rate mma.f16.f16, folded into FP32 running accumulator o[dt] (only 4 extra regs).
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {
-            const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+        for (int dt = 0; dt < NT; dt += 4) {
+            unsigned po[4][2] = {{0u, 0u}, {0u, 0u}, {0u, 0u}, {0u, 0u}};
 #pragma unroll
-            for (int dt = 0; dt < NT; dt += 2) {
-                unsigned b0, b1, b2, b3;
-                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-                mma(o[dt], pa, b0, b1);
-                mma(o[dt + 1], pa, b2, b3);
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                unsigned b0, b1, b2, b3, c0, c1, c2, c3;
+                const int vr = kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(vr, dt * 8 + (lane >> 4) * 8));
+                ldsm4t(c0, c1, c2, c3, Vt + sw<kKeys>(vr, (dt + 2) * 8 + (lane >> 4) * 8));
+                mma_f16(po[0], pa[kb], b0, b1);
+                mma_f16(po[1], pa[kb], b2, b3);
+                mma_f16(po[2], pa[kb], c0, c1);
+                mma_f16(po[3], pa[kb], c2, c3);
+            }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&po[u][0]));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&po[u][1]));
+                o[dt + u][0] = fmaf(o[dt + u][0], corr[0], a0.x);
+                o[dt + u][1] = fmaf(o[dt + u][1], corr[0], a0.y);
+                o[dt + u][2] = fmaf(o[dt + u][2], corr[1], a1.x);
+                o[dt + u][3] = fmaf(o[dt + u][3], corr[1], a1.y);
             }
         }
     };
 
-    __half* kt = reinterpret_cast<__half*>(sm);
-    for (int i = 0; t0 + i <= t1; ++i) {
-        const int tile = t0 + i;
-        const int c0 = cell0(tile);
-        if constexpr (C::kDirect) {
-            constexpr int per_row = HD / 8, total = 2 * kKeys * per_row;
+    if constexpr (C::kDirect) {
+        // <= 48 KiB 3-slot cp.async ring (kKeys=64 -> 3x16 KiB = 48 KiB exact; kKeys=48 -> 3x12 KiB = 36 KiB)
+        const auto slot_of = [&](int st) { return reinterpret_cast<__half*>(sm + st * C::kStage); };
+        const auto issue_f16_part = [&](int tile, int part, __half* dst) {
+            const int c0 = cell0(tile);
+            constexpr int per_row = HD / 8, total = kKeys * per_row;
+#pragma unroll 2
             for (int x = tid; x < total; x += C::kThreads) {
-                const int row = x / per_row, c = x - row * per_row;
-                const int part = row >= kKeys, rr = row - part * kKeys;
+                const int rr = x / per_row, c = x - rr * per_row;
                 const int cell = c0 + rr;
-                uint4 val = make_uint4(0, 0, 0, 0);
+                void* sm_dst = dst + sw<kKeys>(rr, 8 * c);
                 if (cell < cells) {
                     const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k) +
                                           (size_t) cell * (size_t) (part ? cache.vcs : cache.cs);
-                    val = *reinterpret_cast<const uint4*>(base + ((size_t) h * HD + 8 * c) * 2);
+                    cp_async_16(sm_dst, base + ((size_t) h * HD + 8 * c) * 2);
+                } else {
+                    *reinterpret_cast<uint4*>(sm_dst) = make_uint4(0, 0, 0, 0);
                 }
-                *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = val;
             }
-        } else {
-            uint8_t* raw = sm + C::kRawAt;
-            constexpr int row_u4 = C::kRowB / 16, total = 2 * kKeys * row_u4;
+            cp_async_commit();
+        };
+        issue_f16_part(t0, 0, slot_of(0));
+        issue_f16_part(t0, 1, slot_of(1));
+        for (int i = 0; i < n_tiles; ++i) {
+            const int sk = (2 * i) % 3;
+            const int sv = (2 * i + 1) % 3;
+            const int snk = (2 * i + 2) % 3;
+            cp_async_wait<1>();
+            __syncthreads();
+            float sc[NK][4] = {};
+            if (wp < active) qk(slot_of(sk), sc);
+            if (i + 1 < n_tiles) issue_f16_part(t0 + i + 1, 0, slot_of(snk));
+            if (i + 1 < n_tiles) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncthreads();
+            if (wp < active) soft_pv(t0 + i, sc, slot_of(sv));
+            if (i + 1 < n_tiles) issue_f16_part(t0 + i + 1, 1, slot_of(sk));
+        }
+    } else {
+        // <= 34 KiB (kKeys=64: 16 KiB kt + 2x9 KiB cp.async single-part raw ring; strictly <= 48 KiB!)
+        __half* kt = reinterpret_cast<__half*>(sm);
+        const auto raw_of = [&](int st) { return sm + C::kRawAt + st * C::kRaw; };
+        const auto issue_raw_part = [&](int tile, int part, uint8_t* raw) {
+            const int c0 = cell0(tile);
+            constexpr int row_u4 = C::kRowB / 16, total = kKeys * row_u4;
+#pragma unroll 2
             for (int x = tid; x < total; x += C::kThreads) {
-                const int row = x / row_u4, c = x - row * row_u4;
-                const int part = row >= kKeys, rr = row - part * kKeys;
+                const int rr = x / row_u4, c = x - rr * row_u4;
                 const int cell = c0 + rr;
-                uint4 val = make_uint4(0, 0, 0, 0);
+                void* sm_dst = raw + (size_t) rr * C::kRowB + (size_t) c * 16;
                 if (cell < cells) {
                     const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k) +
                                           (size_t) cell * (size_t) (part ? cache.vcs : cache.cs);
-                    val = *reinterpret_cast<const uint4*>(base + (size_t) h * C::kRowB + (size_t) c * 16);
+                    cp_async_16(sm_dst, base + (size_t) h * C::kRowB + (size_t) c * 16);
+                } else {
+                    *reinterpret_cast<uint4*>(sm_dst) = make_uint4(0, 0, 0, 0);
                 }
-                *reinterpret_cast<uint4*>(raw + (size_t) row * C::kRowB + (size_t) c * 16) = val;
             }
             if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
                 const int64_t scale_off = (int64_t) sh.n_kv * C::kRowB;
-                for (int row = tid; row < 2 * kKeys; row += C::kThreads) {
-                    const int part = row >= kKeys, rr = row - part * kKeys;
+                for (int rr = tid; rr < kKeys; rr += C::kThreads) {
                     const int cell = c0 + rr;
-                    uint4 val = make_uint4(0, 0, 0, 0);
+                    void* sm_dst = raw + C::kRawCodes + (size_t) rr * 16;
                     if (cell < cells) {
                         const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k) +
                                               (size_t) cell * (size_t) (part ? cache.vcs : cache.cs);
-                        val = *reinterpret_cast<const uint4*>(base + scale_off);
+                        cp_async_16(sm_dst, base + scale_off);
+                    } else {
+                        *reinterpret_cast<uint4*>(sm_dst) = make_uint4(0, 0, 0, 0);
                     }
-                    *reinterpret_cast<uint4*>(raw + C::kRawCodes + (size_t) row * 16) = val;
                 }
             }
+            cp_async_commit();
+        };
+        // Prefetch K_0 -> raw[0] and V_0 -> raw[1]
+        issue_raw_part(t0, 0, raw_of(0));
+        issue_raw_part(t0, 1, raw_of(1));
+        for (int i = 0; i < n_tiles; ++i) {
+            // Wait K_i (raw[0]), convert K_i -> kt, then issue K_{i+1} -> raw[0] while qk runs!
+            cp_async_wait<1>();
             __syncthreads();
-            convert(raw, kt, tid, C::kThreads);
-        }
-        __syncthreads();
-        if (wp < active) {
+            convert_part(raw_of(0), kt);
+            __syncthreads();
+            if (i + 1 < n_tiles) issue_raw_part(t0 + i + 1, 0, raw_of(0));
             float sc[NK][4] = {};
-            qk(kt, sc);
-            soft_pv(tile, sc, kt + kKeys * HD);
+            if (wp < active) qk(kt, sc);
+            // Wait V_i (raw[1]), convert V_i -> kt, then issue V_{i+1} -> raw[1] while soft_pv runs!
+            if (i + 1 < n_tiles) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncthreads();
+            convert_part(raw_of(1), kt);
+            __syncthreads();
+            if (i + 1 < n_tiles) issue_raw_part(t0 + i + 1, 1, raw_of(1));
+            if (wp < active) soft_pv(t0 + i, sc, kt);
         }
-        __syncthreads();
     }
     if (wp >= active) return;
 #pragma unroll
@@ -641,8 +731,8 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         for (int dt = 0; dt < NT; ++dt) {
             const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
             *reinterpret_cast<float2*>(out + dt * 8) =
-                make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv.x))),
-                            o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv.y))));
+                make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + ex2(-gv.x * kLog2e))),
+                            o[dt][2 * e + 1] * inv * (1.0f / (1.0f + ex2(-gv.y * kLog2e))));
         }
     }
 }
@@ -656,11 +746,12 @@ int shape(PromptArgs& a, int rows, int G) {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     const int n_kv = a.sh.n_kv, per = 16 * kConsumers / G, full = n_kv * ((rows + per - 1) / per);
-    const int big = full / sms * sms / n_kv * n_kv;   // whole waves, whole kv heads
+    const int wave = sms;
+    const int big = full / wave * wave / n_kv * n_kv;   // whole waves, whole kv heads
     const int covered = std::min(rows, big / n_kv * per);
     a.big = big, a.split = rows - covered;
     if (a.split == 0) return big;
-    a.small = std::min(per, (a.split * n_kv + sms - 1) / sms);
+    a.small = std::min(per, (a.split * n_kv + wave - 1) / wave);
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
@@ -726,10 +817,17 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);
 #else
-    if (p.kv_type == KvType::F16) launch<F16, 48, 1>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) launch<I8, 32, 1, 1>(a, rows, G, st);
-    else if (p.kv_type == KvType::N4) launch<N4, 32, 1, 1>(a, rows, G, st);
-    else launch<F8, 48, 1, 1>(a, rows, G, st);
+    if (p.sh.window == 0) {
+        if (p.kv_type == KvType::F16) launch<F16, 64, 3>(a, rows, G, st);         // 3 x 16 = 48 KiB
+        else if (p.kv_type == KvType::I8) launch<I8, 64, 1, 2>(a, rows, G, st);   // 16 + 2x9 = 34 KiB
+        else if (p.kv_type == KvType::N4) launch<N4, 64, 1, 2>(a, rows, G, st);   // 16 + 2x5 = 26 KiB
+        else launch<F8, 64, 1, 2>(a, rows, G, st);                                // 16 + 2x8 = 32 KiB
+    } else {
+        if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);         // 3 x 12 = 36 KiB
+        else if (p.kv_type == KvType::I8) launch<I8, 48, 1, 2>(a, rows, G, st);   // 12 + 2x6.75 = 25.5 KiB
+        else if (p.kv_type == KvType::N4) launch<N4, 48, 1, 2>(a, rows, G, st);   // 12 + 2x3.75 = 19.5 KiB
+        else launch<F8, 48, 1, 2>(a, rows, G, st);                                // 12 + 2x6 = 24 KiB
+    }
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
