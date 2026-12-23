@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
@@ -336,7 +337,7 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
         traits(act_type)->from_float(x, dst, n);
         return;
     }
-    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512 = cpu_avx512_ok();
     if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
             quantize_q8_K_avx512(x, dst, n);
@@ -378,6 +379,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
+        u.down_sectors = false;
         u.d_type = f.up_type;
         u.d_act = f.gu_act;
         u.d_row = f.up_row;
@@ -405,8 +407,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
     // only: an AVX-512 CPU keeps the ggml dot for it.
-    static const bool avx512_vbmi = cpu_avx512_ok();
-    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     static const bool cpu512 = avx512;
@@ -443,6 +445,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
+        if (!avx512 && cpu_avx512_novbmi_ok() && iq512_novbmi_supported(f.gu_type) &&
+            f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+            iq512_novbmi_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
         if (avx2 && iq256_supported(f.gu_type)) {
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
@@ -475,8 +482,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
     }
-    const bool exact_gu_nt = nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS ||
-                             f.gu_type == GGML_TYPE_IQ2_XS || f.gu_type == GGML_TYPE_IQ2_S;
+    const bool exact_gu_nt =
+        nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
     if (avx512 && !soft && !f.gelu && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
         return;
@@ -493,7 +500,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI / NEON kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
-    if (avx512_vbmi && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
@@ -511,15 +518,35 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
+// Keep exceptional input semantics by handing reconstructed canonical rows to
+// the ordinary kernel, using one tile of thread-local scratch on the stack.
+BASALT_NOINLINE static void sector_fallback(const NativeFmt& f, const uint8_t* plane, const void* hq, float* dst, int lo, int hi) {
+    NativeFmt u = f;
+    u.down_sectors = false;
+    u.n_embd = 32;
+    u.down_off = 0;
+    alignas(64) uint8_t tmp[32 * sectors::kStride];
+    for (int r = lo; r < hi; r += 32) {
+        int rows = std::min(hi - r, 32);
+        for (int i = 0; i < rows; ++i) sectors::restore_row(plane, r + i, tmp + i * sectors::kStride);
+        float* out = dst + r;
+        native_down_rows(u, tmp, &hq, 1, &out, 0, rows);
+    }
+}
+
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.down_sectors) {
+        for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
+        return;
+    }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
-    static const bool avx512_vbmi = cpu_avx512_ok();
-    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
@@ -553,7 +580,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512_vbmi && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -572,11 +599,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    // IQ1_M and the multi-row vpgatherdq IQ2_XXS/IQ2_XS/IQ2_S kernels win at nt == 1 (IQ1_S already took
-    // iq1s_512_rows above); IQ3 multi-token kernels pay off once weight decode is amortized across 2+ tokens.
-    const bool exact_dn_nt = nt >= 2 || f.d_type == GGML_TYPE_IQ1_M || f.d_type == GGML_TYPE_IQ2_XXS ||
-                             f.d_type == GGML_TYPE_IQ2_XS || f.d_type == GGML_TYPE_IQ2_S;
-    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && exact_dn_nt && iq1s_512_fits(n)) {
+    // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
+    // once weight decode is amortized across two or more tokens.
+    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
+        iq1s_512_fits(n)) {
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

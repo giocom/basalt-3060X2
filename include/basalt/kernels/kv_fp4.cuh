@@ -56,17 +56,43 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
     return kv4_e2m1_code(fminf(fmaxf(v / s, -6.0f), 6.0f));
 }
 
-// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each value is
-// code x scale, exact in fp32 before the one rounding to fp16.
+// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
+// times its E4M3 scale is exact in fp16 (no rounding).
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
-    const float s = kv4_e4m3_value(scale_byte) * 16384.0f;
-    __half2 h[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        h[e] = __floats2half2_rn(kv4_e2m1_value14(b & 15u) * s, kv4_e2m1_value14(b >> 4) * s);
-    }
-    return *reinterpret_cast<uint4*>(h);
+    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
+    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+    uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        ".reg .b32 t0, t1, t2, t3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "mul.rn.f16x2 %2, t2, %5;\n"
+        "mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "r"(codes), "r"(sc2));
+#else
+    auto dec2 = [&](uint32_t byte) -> uint32_t {
+        const uint32_t c0 = byte & 0xFu, c1 = (byte >> 4) & 0xFu;
+        const uint32_t h0 = ((__byte_perm(0x3E3C3800u, 0x46444240u, c0 & 7u) & 0xFFu) << 8) | ((c0 & 8u) << 12);
+        const uint32_t h1 = ((__byte_perm(0x3E3C3800u, 0x46444240u, c1 & 7u) & 0xFFu) << 8) | ((c1 & 8u) << 12);
+        uint32_t r;
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h0 | (h1 << 16)), "r"(sc2));
+        return r;
+    };
+    out.x = dec2(codes & 0xFFu);
+    out.y = dec2((codes >> 8) & 0xFFu);
+    out.z = dec2((codes >> 16) & 0xFFu);
+    out.w = dec2((codes >> 24) & 0xFFu);
+#endif
+    return out;
 }
 
 // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).
