@@ -328,10 +328,10 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
             core::gpu_mem_info(&free_b, &total_b);
         }
         const uint64_t spare = r == 1 ? reserve + vision_extra : reserve;
-        core::KvFloorShape shape = kv_floor_shape(rank_pack, kv_, want, n_sess, has_drafter(), gran, 0, g.n_layers, r == 0);
+        core::KvFloorShape shape = kv_floor_shape(rank_pack, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, g.n_layers, r == 0);
         shape.label = "CUDA" + std::to_string(tp_devs_[r]);
         const uint64_t own =
-            tp_card_scratch_bytes(tp_geo_, g, n_sess, r == 0, has_drafter(), pack_.has_stq, tp_vr1_) +
+            tp_card_scratch_bytes(tp_geo_, g, n_sess, r == 0, has_drafter(), pack_.has_stq, tp_vr1_, verify_rows()) +
             kTpCardSlack + (r == 0 ? kSessionOwn : 0);
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -429,8 +429,9 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
         c.total = ask.cards[(size_t) r].total;
         c.weights = w_card[r];
         c.reserve = reserve + (r == 1 ? vision_room(pack, ask.req.vision, false) : 0);
-        c.workspace = tp_card_scratch_bytes(rg, g, n_sess, r == 0, draft, pack.has_stq, vr1) + kTpCardSlack;
-        const core::KvFloorShape shape = kv_floor_shape(rank_pack, kv, want, n_sess, draft, gran, 0, g.n_layers, r == 0);
+        const int vrows = verify_rows(pack, ask.req, false);
+        c.workspace = tp_card_scratch_bytes(rg, g, n_sess, r == 0, draft, pack.has_stq, vr1, vrows) + kTpCardSlack;
+        const core::KvFloorShape shape = kv_floor_shape(rank_pack, kv, want, n_sess, draft, vrows, gran, 0, g.n_layers, r == 0);
         c.kv_full = shape.plan.conv(want) + (r == 0 ? kSessionOwn : 0);
         for (int l = 0; l < g.n_layers; ++l)
             if (!g.swa[(size_t) l]) c.kv_per_token += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, false), rg.n_kv, rg.hd);

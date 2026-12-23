@@ -88,6 +88,6 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
 
 /// Device scratch + PromptPath + sync bytes on a TP=2 rank (`main` = rank 0).
 uint64_t tp_card_scratch_bytes(const Geometry& rank_g, const Geometry& full_g, int sessions, bool main, bool drafter,
-                               bool has_stq, int64_t vr1 = 0);
+                               bool has_stq, int64_t vr1 = 0, int vrows = kRows);
 
 }  // namespace basalt::models::museglimmer
