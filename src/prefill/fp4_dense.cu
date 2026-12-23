@@ -1199,6 +1199,7 @@ struct Sm86BlasCtx {
     bool failed = false;
     // Cached single-strip dequantized INT8 weight at buf[0..w_bytes] + scales at buf[w_bytes..]
     const void* cached_w_ptr = nullptr;
+    int cached_w_row0 = 0;
     int cached_w_rows = 0;
     int cached_w_K = 0;
 
@@ -2343,9 +2344,12 @@ template <I8ActMode MODE>
 bool launch_sm86_i8_act(const void* w, const float* w_scale, int64_t rows, int64_t K,
                         const int8_t* a_i8, const float* a_sc, int64_t tokens,
                         float* dst, int64_t ld, const float* silu_gate, int64_t ld_gate,
-                        int8_t* out_i8, float* out_sc, const float* input_scale, cudaStream_t s) {
+                        int8_t* out_i8, float* out_sc, const float* input_scale, cudaStream_t s,
+                        int64_t total_rows = 0, int64_t row_off = 0) {
     if (!sm86_use_i8_prefill()) return false;
-    if (tokens < 128 || rows < 256 || K < 256 || K > 24576 || (rows & 127) != 0)
+    if (total_rows == 0) total_rows = rows;
+    if (tokens < 128 || rows < 256 || K < 256 || K > 24576 || (rows & 127) != 0 ||
+        row_off < 0 || (row_off & 127) != 0 || row_off + rows > total_rows)
         return false;
     const int64_t tok_pad = (tokens + 3) & ~int64_t(3);
     Sm86BlasCtx& ctx = sm86_blas_ctx();
@@ -2374,7 +2378,7 @@ bool launch_sm86_i8_act(const void* w, const float* w_scale, int64_t rows, int64
     int32_t* c0 = reinterpret_cast<int32_t*>(ptr);
 
     const uint8_t* b_codes = static_cast<const uint8_t*>(w);
-    const uint8_t* b_scales = b_codes + (size_t) rows * ((size_t) K >> 1);
+    const uint8_t* b_scales = b_codes + (size_t) total_rows * ((size_t) K >> 1);
     const bool single_strip = (strip_cap >= rows);
 
     cublasSetStream(ctx.h, s);
@@ -2383,17 +2387,19 @@ bool launch_sm86_i8_act(const void* w, const float* w_scale, int64_t rows, int64
     for (int r0 = 0; r0 < (int) rows; r0 += strip_cap) {
         const int sr = (int) std::min<int64_t>(strip_cap, rows - r0);
         const bool cache_hit = single_strip && ctx.cached_w_ptr == b_codes &&
+                               ctx.cached_w_row0 == (int) row_off &&
                                ctx.cached_w_rows == (int) rows && ctx.cached_w_K == (int) K;
         if (!cache_hit) {
             if (K <= 12288) {
                 dequant_nvfp4_to_i8_kernel<256, 3, true><<<(unsigned) sr, 256, 0, s>>>(
-                    b_codes, b_scales, r0, (int) K, w_i8, w_sc0);
+                    b_codes, b_scales, (int) (row_off + r0), (int) K, w_i8, w_sc0);
             } else {
                 dequant_nvfp4_to_i8_kernel<512, 3, true><<<(unsigned) sr, 512, 0, s>>>(
-                    b_codes, b_scales, r0, (int) K, w_i8, w_sc0);
+                    b_codes, b_scales, (int) (row_off + r0), (int) K, w_i8, w_sc0);
             }
             if (single_strip) {
                 ctx.cached_w_ptr = b_codes;
+                ctx.cached_w_row0 = (int) row_off;
                 ctx.cached_w_rows = (int) rows;
                 ctx.cached_w_K = (int) K;
             } else {
@@ -2454,6 +2460,14 @@ bool product_i8_act(const void* w, const float* w_scale, int64_t rows, int64_t K
                     float* dst, int64_t ld, void* stream) {
     return launch_sm86_i8_act<I8ActMode::Plain>(
         w, w_scale, rows, K, a_i8, a_sc, tokens, dst, ld, nullptr, 0, nullptr, nullptr, nullptr, static_cast<cudaStream_t>(stream));
+}
+
+bool product_i8_act_rows(const void* w, const float* w_scale, int64_t total_rows, int64_t row_off, int64_t rows,
+                         int64_t K, const int8_t* a_i8, const float* a_sc, int64_t tokens,
+                         float* dst, int64_t ld, void* stream) {
+    return launch_sm86_i8_act<I8ActMode::Plain>(
+        w, w_scale, rows, K, a_i8, a_sc, tokens, dst, ld, nullptr, 0, nullptr, nullptr, nullptr, static_cast<cudaStream_t>(stream),
+        total_rows, row_off);
 }
 
 bool product_i8_act_silu(const void* w, const float* w_scale, int64_t rows, int64_t K,
