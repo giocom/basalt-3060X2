@@ -697,9 +697,8 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
 #else
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
-    (void) conv; (void) ab; (void) ld_ab; (void) state; (void) state_out; (void) rows; (void) s; (void) out;
-    (void) scratch; (void) scratch_bytes; (void) stream;
-    throw std::runtime_error("mistral5 gdp_scan_tc_tp2: requires sm_90+");
+    (void) scratch; (void) scratch_bytes;
+    gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
 }
 #endif
 }  // namespace basalt::models::mistral5

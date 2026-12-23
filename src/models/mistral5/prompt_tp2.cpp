@@ -176,7 +176,12 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // Include extra pass_streams in the borrow target when rows > rows_ so multi-chunk prompts (16K..64K) amortize
     // cold-expert H2D staging across 2..4 chunks per pass; gracefully step want_p down (4->3->2->1) before shrinking chunk.
     // Sequence-parallel residual (own-row streams, every pass's chunks) on P2P: credit it in the working set it shrinks.
+    // On sm_86 (< sm_100), use the replicated TP=2 path with full ex_rows + w4bf16_gemm.
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    const bool sp = false;
+#else
     const bool sp = m_.tp_link() == bk::TpLink::P2P && g.idx_heads <= 4;
+#endif
     const uint64_t rbytes = (uint64_t) kStreams * g.n_embd * 4u;
     auto st_rows = [&](int nr) -> uint64_t { return (uint64_t) (sp ? sp_stream_rows(nr) : nr); };
     auto init_want_p = [&](int r_chunk) -> int {
@@ -414,7 +419,8 @@ bool TpPromptPath::end(std::string& err) {
 }
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
-                            const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
+                            const std::function<bool()>& stop_fn, bool& windows, std::string& err,
+                            const float* embeds) {
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
 
@@ -459,11 +465,11 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         m_.tp_worker().run_pair([&] { cudaEventSynchronize(tp_->rk[0].staged); },
                                 [&] { cudaEventSynchronize(tp_->rk[1].staged); });
         for (int i = 0; i < nr; ++i) {
-            tp_->io_h[i] = tokens[(size_t) s * R + i];
+            tp_->io_h[i] = tokens ? tokens[(size_t) s * R + i] : g.img_token;
             tp_->io_h[kMaxChunk + i] = (int32_t) (p0 + i);
         }
         int32_t* b_io = tp_->mtp_io_h + (size_t) s * 2 * vr;
-        b_io[0] = tokens[(size_t) s * R];
+        b_io[0] = tokens ? tokens[(size_t) s * R] : g.img_token;
         b_io[vr] = (int32_t) (p0 - 1);
         auto stage_rank = [&](int r) {
             TpRankPf& p = tp_->rk[r];
@@ -473,11 +479,24 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             cudaMemcpyAsync(p.w.io, tp_->io_h, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(p.w.io + p.w.R, tp_->io_h + kMaxChunk, (size_t) nr * 4, cudaMemcpyHostToDevice, st);
             cudaEventRecord(p.staged, st);
-            if (sp)
+            if (embeds) {
+                if (sp) {
+                    const int r0_sp = sp_plans[(size_t) s].row0(r);
+                    const int nr_sp = sp_plans[(size_t) s].own_rows(r);
+                    cudaMemcpyAsync(p.w.hn, embeds + ((size_t) s * R + (size_t) r0_sp) * (size_t) E,
+                                    (size_t) nr_sp * (size_t) E * sizeof(float), cudaMemcpyHostToDevice, st);
+                    replicate_streams(p.w.hn, nr_sp, E, p.w.streams, st);
+                } else {
+                    cudaMemcpyAsync(p.w.hn, embeds + (size_t) s * R * (size_t) E,
+                                    (size_t) nr * (size_t) E * sizeof(float), cudaMemcpyHostToDevice, st);
+                    replicate_streams(p.w.hn, nr, E, p.w.streams, st);
+                }
+            } else if (sp) {
                 embed_streams(m_.embedding(), p.w.io + sp_plans[(size_t) s].row0(r), sp_plans[(size_t) s].own_rows(r), E,
                               p.w.streams, st);
-            else
+            } else {
                 embed_streams(m_.embedding(), p.w.io, nr, E, p.w.streams, st);
+            }
         };
         m_.tp_worker().run_pair([&] { stage_rank(0); }, [&] { stage_rank(1); });
     }
@@ -630,13 +649,22 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                                  w.lat, st, did_rd ? p.xb : nullptr);
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
                     }
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+                    bk::f32_to_bf16_bulk(w.lat, static_cast<uint16_t*>(p.xq_lat), (int64_t) nr * LT, st);
+#else
                     mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
+#endif
                     if (!defer_gdp_moe) {
                         if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+                        const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
+                        run_tp_experts_sm86(g, p, p.eb, l, nr, w.ex_rows, st, colmajor_dn);
+#else
                         const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
                         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
                                         p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, w.ex_rows, st, colmajor_dn);
+#endif
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
@@ -721,11 +749,16 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         if (p.staging) cudaStreamWaitEvent(p.moe_st, p.copied[l & 1], 0);
                         ExpertBufs eb_gdp = p.eb;
                         eb_gdp.xq_h = p.gdp_xq_h;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+                        const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
+                        run_tp_experts_sm86(g, p, eb_gdp, l, nr, p.gdp_ex_rows, p.moe_st, colmajor_dn);
+#else
                         const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
                         expert_products(g, eb_gdp, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE),
                                         p.xq_lat, nr, p.ids_mine, nr, (int64_t) nr * k, p.gdp_ex_rows, p.moe_st,
                                         colmajor_dn);
+#endif
                         if (p.staging && !hold_stage) {
                             cudaEventRecord(p.done[l & 1], p.moe_st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
@@ -954,6 +987,42 @@ bool Session::prefill_tp2(const model::PrefillRequest& r, std::string& err) {
         return false;
     }
     if (done == r.n_tokens) stale_ = false;
+    return true;
+}
+
+bool Session::prefill_tp2_embeddings(const float* embeds, int n_rows, int64_t pos, std::string& err) {
+    if (!settle(pos, err)) return false;
+    hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
+    const int E = g_.n_embd;
+    bool windows = false;
+    for (int t0 = 0; t0 < n_rows;) {
+        const int64_t at = pos + t0;
+        int n = n_rows - t0;
+        if (t0 > 0 && !settle(at, err)) return false;
+        const bool tail = n <= chunk_from();
+        if (windows || tail) {
+            if (!prompt_end(err)) return false;
+            n = std::min(w_.R, n);
+            if (!forward_tp2(nullptr, n, at, 0, 0, err, false, false, embeds + (size_t) t0 * (size_t) E)) return false;
+        } else {
+            if (!tp_prompt_->run_pass(*this, nullptr, n, at, {}, windows, err, embeds + (size_t) t0 * (size_t) E))
+                return false;
+            if (windows) continue;
+        }
+        hist_.insert(hist_.end(), (size_t) n, g_.img_token);
+        t0 += n;
+    }
+    head_rows_ = 0;
+    head_full_ = true;
+    bool s0 = false, s1 = false;
+    m_.tp_worker().run_pair([&] { s0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                            [&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+    if (!s0 || !s1 || m_.tp_timed_out_any()) {
+        m_.tp_recover_or_exit(2000);
+        err = "tensor-mode picture sync failed";
+        return false;
+    }
+    stale_ = false;
     return true;
 }
 

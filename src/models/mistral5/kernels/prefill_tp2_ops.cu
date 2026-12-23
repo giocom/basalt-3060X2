@@ -514,8 +514,7 @@ void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
 #else
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, void* stream) {
-    (void) conv; (void) ab; (void) ld_ab; (void) state; (void) state_out; (void) rows; (void) s; (void) out; (void) stream;
-    throw std::runtime_error("mistral5 gdp_scan_prompt_tp2: requires sm_90+");
+    gdp_scan_prompt(conv, s.conv_cols(), ab, ld_ab, state, state_out, rows, s, out, stream);
 }
 #endif
 

@@ -542,7 +542,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
-    if (req.vision) return fail("--gpu-mode tensor does not support --vision");
+    if (req.vision && !g.vision) return fail("--vision: the pack has no image encoder");
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -777,8 +777,16 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                                             /*need_draft_logits=*/false);
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
+    uint64_t vis_b0 = 0;
+    if (req.vision) {
+        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
+        vis_b0 = vis_.region_bytes();
+        basalt::log::info("basalt mistral5",
+                          "gpu-mode tensor: image encoder %.2f GiB staged in page-locked RAM, reserving %.2f GiB on GPU %d",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_b0 / (double) kGiB, device_);
+    }
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + vis_b0 + kModuleRoom;
     const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {

@@ -245,6 +245,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                                               " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
         }
     }
+    if (m_.tp2() && cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: the session stream failed before image encode"};
     grid = {};
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);
     if (borrow) {
@@ -258,7 +260,16 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
-    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor reads no picture rows"};
+    if (m_.tp2()) {
+        if (stale_ && pos > 0) return stale();
+        if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
+        if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+        if (model::Result b = ensured(pos + n_rows); !b.ok()) return b;
+        std::string err;
+        stale_ = true;
+        if (!prefill_tp2_embeddings(rows, n_rows, pos, err)) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};

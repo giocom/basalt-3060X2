@@ -123,8 +123,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision) {
-        p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (req.vision && !g.vision) {
+        p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -249,6 +249,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.cards.push_back(c);
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
+    if (req.vision && g.vision) p.host.pinned += ImageEncoder::staged_bytes(g);
     p.host.pinned += TpPromptPath::host_bytes(vr);
     platform::HostMemory hm;
     const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;

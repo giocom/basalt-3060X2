@@ -47,6 +47,21 @@ void check(const char* what) {
 
 bool aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
 
+// Maximum resident blocks of `kernel` at `threads` per block on the current device.
+// Multi-block TP kernels that spin on an all-block barrier must never launch more blocks than can reside
+// concurrently (e.g. 28-SM RTX 3060 fits 1x768-thread block/SM = 28 blocks, so rows=32 would deadlock).
+template <class Fn>
+int max_concurrent_blocks(Fn kernel, int threads) {
+    int dev = 0, sms = 0, bpm = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpm, kernel, threads, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
+    }
+    return std::max(1, sms * bpm);
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -750,18 +765,34 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     }
     const SyncArgs sa = sync_args(sync);
     const bool merge = bell != nullptr && ring_tab != nullptr && host_rows != nullptr && seq != nullptr;
-    auto launch = [&](auto fn, const unsigned long long* rt, const float* hr, MoeBell* bl, const uint32_t* sq) {
-        bk::launch_pdl(fn, dim3(rows), dim3(kRowThreads), 0, cs, e, w, ids, own_mask, k, width, norm, eps, out, rt, hr,
-                       bl, sq, sa);
+    auto launch = [&](auto fn, int r0, int sn, const unsigned long long* rt, const float* hr, MoeBell* bl,
+                      const uint32_t* sq) {
+        bk::launch_pdl(fn, dim3((unsigned) sn), dim3(kRowThreads), 0, cs, e + (size_t) r0 * k * width,
+                       w + (size_t) r0 * k, ids + (size_t) r0 * k, own_mask, k, width, norm, eps,
+                       out + (size_t) r0 * width, rt, hr, bl, sq, sa);
     };
     if (merge) {
-        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, true>, ring_tab, host_rows, bell, seq);
-        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, true>, ring_tab, host_rows, bell, seq);
-        else launch(tp_latent_ar_norm_kernel<true, false, true>, ring_tab, host_rows, bell, seq);
+        const auto mfn = sync.link == TpLink::P2P ? tp_latent_ar_norm_kernel<true, true, true>
+                                                  : tp_latent_ar_norm_kernel<true, false, true>;
+        if (rows > 1 && rows > max_concurrent_blocks(mfn, kRowThreads)) {
+            moe_merge(ids, rows, k, ring_tab, host_rows, const_cast<float*>(e), width, bell, seq, stream);
+            latent_masked_sum(e, w, ids, own_mask, rows, k, width, out, stream);
+            bk::tp_allreduce_f32(out, out, rows * width, sync, stream);
+            bk::rms_norm_rows(out, norm, rows, width, eps, out, stream);
+            check("tp_latent_merge_allreduce_norm");
+            return;
+        }
+        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, true>, 0, 1, ring_tab, host_rows, bell, seq);
+        else launch(mfn, 0, rows, ring_tab, host_rows, bell, seq);
     } else {
-        if (rows == 1) launch(tp_latent_ar_norm_kernel<false, true, false>, nullptr, nullptr, nullptr, nullptr);
-        else if (sync.link == TpLink::P2P) launch(tp_latent_ar_norm_kernel<true, true, false>, nullptr, nullptr, nullptr, nullptr);
-        else launch(tp_latent_ar_norm_kernel<true, false, false>, nullptr, nullptr, nullptr, nullptr);
+        const auto mfn = sync.link == TpLink::P2P ? tp_latent_ar_norm_kernel<true, true, false>
+                                                  : tp_latent_ar_norm_kernel<true, false, false>;
+        const int cap = rows == 1 ? 1 : max_concurrent_blocks(mfn, kRowThreads);
+        for (int r0 = 0; r0 < rows; r0 += cap) {
+            const int sn = std::min(cap, rows - r0);
+            if (sn == 1) launch(tp_latent_ar_norm_kernel<false, true, false>, r0, 1, nullptr, nullptr, nullptr, nullptr);
+            else launch(mfn, r0, sn, nullptr, nullptr, nullptr, nullptr);
+        }
     }
     check("tp_latent_merge_allreduce_norm");
 }
@@ -792,17 +823,39 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 
 namespace {
 // The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+// Splits rows into occupancy-safe strips so a 28-SM GPU never deadlocks on a 32-row window barrier.
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
-    const bool multi = rows > 1, u2 = a.update2 != nullptr;
-    const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
+    const bool u2 = a.update2 != nullptr;
+    const int thr = a.width >> 2;
+    const dim3 b((unsigned) thr);
     auto go = [&](auto wc) {
         constexpr int w = decltype(wc)::value;
-        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+        const auto mfn = p2p ? (u2 ? tp_ar_stream_step_kernel<w, true, true, true>
+                                   : tp_ar_stream_step_kernel<w, true, true, false>)
+                             : (u2 ? tp_ar_stream_step_kernel<w, true, false, true>
+                                   : tp_ar_stream_step_kernel<w, true, false, false>);
+        const int cap = rows == 1 ? 1 : max_concurrent_blocks(mfn, thr);
+        for (int r0 = 0; r0 < rows; r0 += cap) {
+            const int sn = std::min(cap, rows - r0);
+            TpStepArgs sub = a;
+            if (r0 > 0) {
+                sub.streams = a.streams + (size_t) r0 * (size_t) kStreams * (size_t) a.width;
+                sub.update = a.update + (size_t) r0 * (size_t) a.width;
+                if (sub.update2) sub.update2 = a.update2 + (size_t) r0 * (size_t) a.width;
+                for (int j = 0; j < a.reads; ++j) {
+                    if (sub.read[j].out) sub.read[j].out = a.read[j].out + (size_t) r0 * (size_t) a.width;
+                    if (sub.read[j].out_q)
+                        sub.read[j].out_q = static_cast<Q81*>(a.read[j].out_q) + (size_t) r0 * (size_t) (a.width >> 5);
+                }
+            }
+            const dim3 g((unsigned) sn);
+            if (sn == 1) {
+                if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, sub, sa);
+                else bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, sub, sa);
+            } else {
+                bk::launch_pdl(mfn, g, b, 0, cs, sub, sa);
+            }
+        }
     };
     if (p2p) go(std::integral_constant<int, kWireBF16>{});
     else go(std::integral_constant<int, kWireF32>{});
@@ -900,11 +953,20 @@ void tp_mtp_sdsa_moe_ar(const float* x_in, const float* sdsa_partial, float* res
         check("tp_mtp_sdsa_moe_ar");
         return;
     }
-    // a block per row in one exchange: each row's bits are the 1-row kernel's
+    // a block per row in occupancy-safe strips: each row's bits are the 1-row kernel's
     if (rows > 1 && fast && (int64_t) rows * (width_e + width_l) <= sync.max_f32_elems) {
         const auto kern = sync.link == TpLink::P2P ? tp_mtp_ar_kernel<true, true> : tp_mtp_ar_kernel<true, false>;
-        bk::launch_pdl(kern, dim3((unsigned) rows), dim3(kOneThreads), 0, cs, x_in, sdsa_partial, res_out, ex_rows, rw,
-                       ids, own_mask, k, width_e, width_l, lat_norm, eps, lat_out, sync_args(sync));
+        const int cap = max_concurrent_blocks(kern, kOneThreads);
+        const SyncArgs sa = sync_args(sync);
+        for (int r0 = 0; r0 < rows; r0 += cap) {
+            const int sn = std::min(cap, rows - r0);
+            const auto fn = sn == 1 ? tp_mtp_ar_kernel<false, true> : kern;
+            bk::launch_pdl(fn, dim3((unsigned) sn), dim3(kOneThreads), 0, cs,
+                           x_in + (size_t) r0 * width_e, sdsa_partial + (size_t) r0 * width_e,
+                           res_out + (size_t) r0 * width_e, ex_rows + (size_t) r0 * k * width_l,
+                           rw + (size_t) r0 * k, ids + (size_t) r0 * k, own_mask, k, width_e, width_l,
+                           lat_norm, eps, lat_out + (size_t) r0 * width_l, sa);
+        }
         check("tp_mtp_sdsa_moe_ar");
         return;
     }
@@ -934,16 +996,21 @@ void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const 
         if (out_q) bk::native_quantize_q8_1(out, out_q, width, rows, stream);
         return;
     }
-    const dim3 grid((unsigned) rows), thr((unsigned) (width >> 2));
-    if (rows == 1)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<false, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else if (sync.link == TpLink::P2P)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, false>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
+    const int nthr = width >> 2;
+    const dim3 thr((unsigned) nthr);
+    const auto mfn = sync.link == TpLink::P2P ? tp_mtp_ffn_ar_norm_kernel<true, true>
+                                              : tp_mtp_ffn_ar_norm_kernel<true, false>;
+    const int cap = rows == 1 ? 1 : max_concurrent_blocks(mfn, nthr);
+    const SyncArgs sa = sync_args(sync);
+    for (int r0 = 0; r0 < rows; r0 += cap) {
+        const int sn = std::min(cap, rows - r0);
+        const dim3 grid((unsigned) sn);
+        void* sub_q = out_q ? static_cast<void*>(static_cast<Q81*>(out_q) + (size_t) r0 * (size_t) (width >> 5))
+                            : nullptr;
+        const auto fn = sn == 1 ? tp_mtp_ffn_ar_norm_kernel<false, true> : mfn;
+        bk::launch_pdl(fn, grid, thr, 0, cs, a + (size_t) r0 * width, b + (size_t) r0 * width,
+                       res + (size_t) r0 * width, norm, eps, width, out + (size_t) r0 * width, sub_q, sa);
+    }
     check("tp_mtp_ffn_ar_norm");
 }
 

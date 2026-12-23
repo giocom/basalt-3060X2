@@ -369,6 +369,7 @@ struct W4Bf16Args {
     float* dst_f32 = nullptr;
     int64_t ld_dst = 0;
     float clamp = 0.0f;
+    bool colmajor_w = false;
 };
 int w4bf16_max_blocks(int64_t total_rows, int n);
 void w4bf16_plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
