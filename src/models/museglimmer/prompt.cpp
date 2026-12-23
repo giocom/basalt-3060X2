@@ -286,6 +286,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
+    bool last_is_tap = false;
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == g.n_layers - 1) last_is_tap = true;
+    const bool skip_last_tail = m.flags().prompt_skip && (l1 == g.n_layers) && (g.n_layers > 1) && !last_is_tap;
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -296,6 +300,20 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        if (skip_last_tail && l == g.n_layers - 1) {
+            // PromptPath produces no logits (head_rows_=0) and DFlash-2 taps stop before the last layer:
+            // only K/V projections and KV-cache writes are observable; skip global attn, O, FFN, and cvec.
+            if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+            else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+            Prep p;
+            p.q = nullptr, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldk = p.ldv = QG, p.pos = pos;
+            p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+            p.q_out = nullptr;
+            p.kv.c[0] = caches[(size_t) l];
+            attn_prep(p, rows, st);
+            if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+            break;
+        }
         if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
@@ -361,6 +379,13 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
     const int offB = (rank == 0) ? 0 : r_mid;
     const int rowsB = (rank == 0) ? r_mid : (rows - r_mid);
     const size_t half_bf16 = ((size_t) (kChunk / 2) * (size_t) E * sizeof(uint16_t) + 255u) & ~size_t(255u);
+    bool last_is_tap = false;
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == rg.n_layers - 1) last_is_tap = true;
+    const bool skip_last_tail = m.flags().prompt_skip && (rg.n_layers > 1) && !last_is_tap;
+    const bool can_slice_kv_i8 =
+        skip_last_tail && (2 * kd >= 256) && ((2 * kd) & 127) == 0 && ((2 * qd) & 127) == 0 && E >= 256 && E <= 8192;
+
     const bool use_fast_i8 =
         fp4d::sm86_i8_active() && m.tp_link() == TpLink::P2P &&
         rows >= 512 && rowsA >= 128 && rowsB >= 128 &&
@@ -389,6 +414,25 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
         for (int l = 0; l < rg.n_layers; ++l) {
             const LayerWeights& w = m.layer(l, rank);
             const LayerShape& s = w.sh;
+            if (skip_last_tail && l == rg.n_layers - 1) {
+                // PromptPath produces no logits and DFlash-2 taps stop at layer 49:
+                // only K/V cache writes on the last (global) layer are observable.
+                Prep p;
+                p.q = nullptr;
+                p.k = can_slice_kv_i8 ? qg_ : (qg_ + 2 * qd);
+                p.v = can_slice_kv_i8 ? (qg_ + kd) : (qg_ + 2 * qd + kd);
+                p.ldk = p.ldv = can_slice_kv_i8 ? (2 * kd) : QG;
+                p.pos = pos;
+                p.q_scale = rg.q_scale / std::sqrt((float) rg.hd);
+                p.rope = w.rope;
+                p.eps = rg.rms_eps;
+                p.sh = s;
+                p.kv_type = m.layer_kv_type(l);
+                p.q_out = nullptr;
+                p.kv.c[0] = caches[(size_t) l];
+                attn_prep(p, rows, st);
+                break;
+            }
             Prep p;
             p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
             p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
@@ -462,8 +506,14 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                         fp4d::rms_norm_quantize_i8(x_ + (size_t) ob * E, wn.attn_norm, rg.rms_eps, nb, E,
                                                    i8_in + (size_t) ob * E, i8_in_sc + ob, st);
                         // qg_[ob] is safe: i8_down finished before AG, and bf16_send_ffn lives in att_!
-                        if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) ob * E, i8_in_sc + ob,
-                                                  nb, qg_ + (size_t) ob * QG, QG, st)) {
+                        if (can_slice_kv_i8 && l + 1 == rg.n_layers - 1) {
+                            if (!fp4d::product_i8_act_rows(wn.qgkv.w, wn.qgkv.scale, QG, 2 * qd, 2 * kd, E,
+                                                           i8_in + (size_t) ob * E, i8_in_sc + ob,
+                                                           nb, qg_ + (size_t) ob * (2 * kd), 2 * kd, st)) {
+                                throw std::runtime_error("museglimmer prompt: sm86 i8 last.kv Half B failed");
+                            }
+                        } else if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) ob * E, i8_in_sc + ob,
+                                                         nb, qg_ + (size_t) ob * QG, QG, st)) {
                             throw std::runtime_error("museglimmer prompt: sm86 i8 next.qgkv Half B failed");
                         }
                     }
@@ -481,8 +531,14 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                 const LayerWeights& wn = m.layer(l + 1, rank);
                 fp4d::rms_norm_quantize_i8(x_ + (size_t) offA * E, wn.attn_norm, rg.rms_eps, rowsA, E,
                                            i8_in + (size_t) offA * E, i8_in_sc + offA, st);
-                if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) offA * E, i8_in_sc + offA,
-                                          rowsA, qg_ + (size_t) offA * QG, QG, st)) {
+                if (can_slice_kv_i8 && l + 1 == rg.n_layers - 1) {
+                    if (!fp4d::product_i8_act_rows(wn.qgkv.w, wn.qgkv.scale, QG, 2 * qd, 2 * kd, E,
+                                                   i8_in + (size_t) offA * E, i8_in_sc + offA,
+                                                   rowsA, qg_ + (size_t) offA * (2 * kd), 2 * kd, st)) {
+                        throw std::runtime_error("museglimmer prompt: sm86 i8 last.kv Half A failed");
+                    }
+                } else if (!fp4d::product_i8_act(wn.qgkv.w, wn.qgkv.scale, QG, E, i8_in + (size_t) offA * E, i8_in_sc + offA,
+                                                 rowsA, qg_ + (size_t) offA * QG, QG, st)) {
                     throw std::runtime_error("museglimmer prompt: sm86 i8 next.qgkv Half A failed");
                 }
             }
@@ -499,6 +555,17 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
     for (int l = 0; l < rg.n_layers; ++l) {
         const LayerWeights& w = m.layer(l, rank);
         const LayerShape& s = w.sh;
+        if (skip_last_tail && l == rg.n_layers - 1) {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+            Prep p;
+            p.q = nullptr, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldk = p.ldv = QG, p.pos = pos;
+            p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+            p.kv_type = m.layer_kv_type(l);
+            p.q_out = nullptr;
+            p.kv.c[0] = caches[(size_t) l];
+            attn_prep(p, rows, st);
+            break;
+        }
         fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;

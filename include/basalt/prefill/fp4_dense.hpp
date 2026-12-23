@@ -93,6 +93,13 @@ bool product_i8_act(const void* w, const float* w_scale, int64_t rows, int64_t K
                     const int8_t* a_i8, const float* a_sc, int64_t tokens,
                     float* dst, int64_t ld, void* stream);
 
+/// Same as product_i8_act, computing only the contiguous row slice [row_off, row_off + rows) of a
+/// total_rows x K NVFP4_PLANES weight matrix into dst[t * ld + 0..rows). Both row_off and rows must be
+/// multiples of 128 (and rows >= 256). Returns false if unsupported.
+bool product_i8_act_rows(const void* w, const float* w_scale, int64_t total_rows, int64_t row_off, int64_t rows,
+                         int64_t K, const int8_t* a_i8, const float* a_sc, int64_t tokens,
+                         float* dst, int64_t ld, void* stream);
+
 /// Same as product_i8_act, fused with SiLU epilogue: dst[t, r] = silu(y[t, r]).
 bool product_i8_act_silu(const void* w, const float* w_scale, int64_t rows, int64_t K,
                          const int8_t* a_i8, const float* a_sc, int64_t tokens,
