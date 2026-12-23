@@ -1,7 +1,7 @@
 # Muse-Glimmer-1.5-30B-NVFP4 — 2× RTX 3060 12GB (`sm_86`) 포팅 및 최적화 리포트
 
 > **기준 베이스**: `upstream/main` (`v0.10.0+`, `208b5b203`) + `basalt-3060X2` `sm_86` 오버레이 (`main`, `basalt:sm86` 단일 이미지)
-> **최종 검증일**: 2026-12-21
+> **최종 검증일**: 2026-12-23
 
 ---
 
@@ -95,10 +95,21 @@
 - `docker-compose.yml`에서 `REFUSAL=ON|OFF` (+ `REFUSAL_SCALE`, `REFUSAL_VECTOR`, `REFUSAL_LAYER_RANGE`) 자동 매핑:
   - `REFUSAL=ON` 기본값: `/data/control-vectors/Muse-Glimmer-1.5-30B-refusal-direction.gguf:1.0`, `cvec-mode=project`, `cvec-dir=per-layer`, `layer-range=[1, 51]`.
 
-### 3.7 `sm_86` 48 KiB 이중 버퍼 FlashAttention (`attn_prompt.cu`, `feat/sm86-flash-attn-f16`)
+### 3.7 `sm_86` 48 KiB 이중 버퍼 FlashAttention (`attn_prompt.cu`, `41b7fa25a`, PR #5)
 - **`sm_86` 2배율 `mma.f16.f16` PV (4-way `dt` ILP) + FP32 `QK^T` / FP32 외부 누산**: `sm_86`의 2배율 Tensor Core (`102 TFLOP/s`)를 `PV`에 적용하면서 `QK^T`와 타일 간 누산은 FP32로 유지해 패리티(`rel rms 0.00030~0.00041`) 100% 통과.
 - **48 KiB SMEM 절벽 회피 (`<= 48 KiB` 3-슬롯 `F16` / `34 KiB` `I8` 단일 파트 `cp.async` 링)**: `sm_86`에서 SMEM > 48 KiB 초과 시 발생하는 2× 성능 급락을 회피하면서 글로벌 레이어 `kKeys=64`, SWA `kKeys=48`, 8-warp 균형 스케줄링으로 **커널 단독 1.40~1.89× 가속**(`I8 Global 64K`: `66.2 → 41.0 ms`, `F16 Global 32K`: `33.8 → 17.8 ms`).
 - **실측 엔드투엔드 TP=2 프리필 (`kv=int8`)**: **`16K: 1,774.4 t/s` (`9.23 s`) · `32K: 1,674.6 t/s` (`19.57 s`, 94.4% 유지) · `64K: 1,508.6 t/s` (`43.44 s`, 85.0% 유지)**.
+
+### 3.8 마지막 층(51층) KV-only 프리필 스킵 (`8e2b65aed`, PR #6)
+- **원리**: `PromptPath` 프리필(`head_rows_ = 0`)은 로짓을 생성하지 않고(마지막 토큰 1개는 별도 `decode_window`로 평가) DFlash-2 드래프터 탭도 49층(`kTapLayers = {1, 13, 25, 37, 49}`)까지만 참조하므로, 마지막 글로벌 어텐션 층(51층)의 Q·Gate·글로벌 어텐션·`O_proj`·FFN·TP All-Reduce 2회·`cvec(51)`을 전부 생략하고 **K·V 프로젝션 및 KV 캐시 기록만 수행** (`--no-prompt-skip` 플래그로 비활성화 가능).
+- **구현**:
+  - `fp4_dense::product_i8_act_rows()`: `NVFP4_PLANES` 가중치에서 128행 정렬 슬라이스(rank당 K·V `256 / 4,352`행, 5.9%)만 디퀀트·GEMM (`Sm86BlasCtx::cached_w_row0` 캐시 키로 Half B → Half A 재디퀀트 0회, 추가 VRAM 0).
+  - `museglimmer::attn_prep()`: `p.q == nullptr || p.q_out == nullptr` 시 K·V 헤드만 런치해 캐시에 기록.
+  - TP=2 `fast-i8`(50층 lookahead K·V 슬라이스), TP=2 폴백, 단일 GPU/Split(`l1 == g.n_layers`) 전 경로 적용.
+- **무손실 실측 A/B 프리필 (`--no-prompt-skip` vs 기본값, `kv=int8`, `batched prefill`)**:
+  - **`16K` (`16,384`)**: `8,896 → 8,725 ms` (**`1,841.7 → 1,877.8 t/s`**, **`-1.92%`**)
+  - **`32K` (`32,768`)**: `18,924 → 18,456 ms` (**`1,731.6 → 1,775.5 t/s`**, **`-2.47%`**)
+  - **`64K` (`65,536`)**: `42,473 → 41,183 ms` (**`1,543.0 → 1,591.3 t/s`**, **`-3.04%`**, `-1.29 s`) — 256K 구간 추정 `-4.8%` (`-13.3 s`).
 
 ---
 
@@ -106,9 +117,9 @@
 
 > 환경: 2× RTX 3060 12GB (`--kv int8`, `--vram-reserve-mib 300`, TDP 170W)
 
-| 테스트 | 초기 포팅 (`5dc2ba17a`, split) | Split 최종 (`f380eb4d4`) | TP=2 v1 (`7a465f5c3`) | TP=2 v3 (`2e0d84e6c`) | **TP=2 v4 최종 (`e3887a301`)** | 초기 대비 |
+| 테스트 | 초기 포팅 (`5dc2ba17a`, split) | Split 최종 (`f380eb4d4`) | TP=2 v1 (`7a465f5c3`) | TP=2 v3 (`2e0d84e6c`) | **TP=2 v4 최종 (`8e2b65aed`)** | 초기 대비 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`pp16384` (프리필)** | 287 t/s | 853 t/s | 881 t/s | 1,383 t/s | **1,774 t/s** *(`32K`: **1,675 t/s**, `64K`: **1,509 t/s**)* | **6.18×** |
+| **`pp16384` (프리필)** | 287 t/s | 853 t/s | 881 t/s | 1,383 t/s | **1,878 t/s** *(`32K`: **1,776 t/s**, `64K`: **1,591 t/s**)* | **6.54×** |
 | **`tg conv` (대화)** | 18.7 t/s | 50.5 t/s | 67.6 t/s | 67.6 t/s | **~68 t/s** | **3.6×** |
 | **`tg struct` (코드/구조)** | 40.1 t/s | 169.8 t/s | 264.7 t/s | 265 t/s | **266 t/s** *(acc 97.4%)* | **6.63×** |
 | **`tg prose` (산문)** | 6.2 t/s *(조기종료)* | 37.2 t/s | 53.2 t/s | 53.2 t/s | **~53 t/s** | **8.5×** |
@@ -126,6 +137,7 @@
 - 4,500토큰 멀티청크 그리디 검증: `--spec 0 == --spec 16` **16토큰 전체 비트 일치**
 - 실서버 복합 검증 (`TP=2`, `256K`, `VISION=ON`): 13.5K 장문 프리필 (`1,711 t/s`) + `1024×768` PNG 이미지 비전 요청 (`HTTP 200`, 정확한 내용 인식) + 후속 텍스트 턴 연속 통과
 - `REFUSAL=ON` 검증: `basalt config check` 통과, `control vector mode = project, dir = per-layer, layers 1..51 (51 steered)` 로드 및 1,200토큰 fast-i8 프리필·디코드 정상 통과
+- 마지막 층 KV-only 프리필 비트 패리티 (`--no-prompt-skip` vs 기본값): `2,300`토큰(fast-i8 + fallback + 16생성, 3,232,768 FP32 로짓), `1,200`토큰 + `REFUSAL=ON` cvec 1..51(1,616,384 로짓), `16,384` 프리필(202,048 로짓) **전 항목 `bitwise_equal=True`, `max_abs_diff=0.000e+00`**
 
 ---
 
