@@ -623,9 +623,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 100
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
+#endif
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

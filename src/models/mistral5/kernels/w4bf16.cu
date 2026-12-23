@@ -119,7 +119,7 @@ struct alignas(16) W4Smem {
     int32_t tok[kBN]; // 256 B
 };
 
-template <bool GATHER, bool FUSED_RELU2_BF16, bool SCATTER>
+template <bool GATHER, bool FUSED_RELU2_BF16, bool SCATTER, bool COLMAJOR = false>
 __global__ void __launch_bounds__(kThreads, 2) w4bf16_gemm_kernel(W4Bf16Args a) {
     const int tb = (int) blockIdx.y;
     const int total_blks = a.blk_off[a.n];
@@ -169,18 +169,41 @@ __global__ void __launch_bounds__(kThreads, 2) w4bf16_gemm_kernel(W4Bf16Args a) 
         cp_commit();
     };
 
-    // Coalesced A4 load: 128 rows x 17 uint16_t = 2176 halfwords (contiguous along each row)
-    // Warp reads ~2 consecutive rows at a time -> 100% coalesced L1/L2 cache lines!
+    // Coalesced A4 load: row-major reads 128 rows x 17 halfwords; col-major (sparse_down) reads
+    // 32-column-major groups [cg][scales[w_rows] | cols[32][w_rows/2]] with 32-row coalesced warp loads.
     const uint8_t* w_tile = w_base + (size_t) row_base * row_bytes;
+    const size_t cm_group_bytes = (size_t) a.w_rows * (size_t) kMxfp4Block;
+    const size_t cm_col_stride = (size_t) (a.w_rows >> 1);
     auto load_a4 = [&](int st, int kt) {
-        const size_t k_off = (size_t) kt * kA4StageRow;
-        uint16_t* dst_base = reinterpret_cast<uint16_t*>(&sm.u.main.a4[st][0][0]);
+        if constexpr (COLMAJOR) {
+            const int kb = tid >> 7;       // 0 or 1 (2 x 32-col groups per 64-K stage)
+            const int r_local = tid & 127; // 0..127 rows
+            const int row = row_base + r_local;
+            const int cg = kt * 2 + kb;
+            const uint8_t* g_ptr = w_base + (size_t) cg * cm_group_bytes;
+            const uint8_t* cols = g_ptr + (size_t) a.w_rows;
+            const int ch = row >> 6;
+            const int k = row & 31;
+            const int shift = ((row >> 5) & 1) << 2;
+            const size_t row_off = (size_t) ch * 32u + (size_t) k;
+            uint8_t* dst = &sm.u.main.a4[st][r_local][kb * kMxfp4Block];
+            dst[0] = __ldg(g_ptr + row);
 #pragma unroll
-        for (int idx = tid; idx < kBM * 17; idx += kThreads) {
-            const int r = idx / 17;
-            const int c = idx - r * 17;
-            const uint16_t* src = reinterpret_cast<const uint16_t*>(w_tile + (size_t) r * row_bytes + k_off);
-            dst_base[r * 18 + c] = __ldg(src + c);
+            for (int m = 0; m < 16; ++m) {
+                const uint8_t vlo = __ldg(cols + (size_t) m * cm_col_stride + row_off);
+                const uint8_t vhi = __ldg(cols + (size_t) (m + 16) * cm_col_stride + row_off);
+                dst[1 + m] = (uint8_t) (((vlo >> shift) & 0x0Fu) | (((vhi >> shift) & 0x0Fu) << 4));
+            }
+        } else {
+            const size_t k_off = (size_t) kt * kA4StageRow;
+            uint16_t* dst_base = reinterpret_cast<uint16_t*>(&sm.u.main.a4[st][0][0]);
+#pragma unroll
+            for (int idx = tid; idx < kBM * 17; idx += kThreads) {
+                const int r = idx / 17;
+                const int c = idx - r * 17;
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(w_tile + (size_t) r * row_bytes + k_off);
+                dst_base[r * 18 + c] = __ldg(src + c);
+            }
         }
     };
 
@@ -340,11 +363,14 @@ void w4bf16_gemm(const W4Bf16Args& a, void* stream) {
     const dim3 grid((unsigned) (a.w_rows / kBM), (unsigned) a.blocks);
     const cudaStream_t st = (cudaStream_t) stream;
     if (a.dst_bf16 != nullptr) {
-        if (a.ids != nullptr) w4bf16_gemm_kernel<true, true, false><<<grid, kThreads, 0, st>>>(a);
-        else                  w4bf16_gemm_kernel<false, true, false><<<grid, kThreads, 0, st>>>(a);
+        if (a.ids != nullptr) w4bf16_gemm_kernel<true, true, false, false><<<grid, kThreads, 0, st>>>(a);
+        else                  w4bf16_gemm_kernel<false, true, false, false><<<grid, kThreads, 0, st>>>(a);
+    } else if (a.colmajor_w) {
+        if (a.dst_ids != nullptr) w4bf16_gemm_kernel<false, false, true, true><<<grid, kThreads, 0, st>>>(a);
+        else                      w4bf16_gemm_kernel<false, false, false, true><<<grid, kThreads, 0, st>>>(a);
     } else {
-        if (a.dst_ids != nullptr) w4bf16_gemm_kernel<false, false, true><<<grid, kThreads, 0, st>>>(a);
-        else                      w4bf16_gemm_kernel<false, false, false><<<grid, kThreads, 0, st>>>(a);
+        if (a.dst_ids != nullptr) w4bf16_gemm_kernel<false, false, true, false><<<grid, kThreads, 0, st>>>(a);
+        else                      w4bf16_gemm_kernel<false, false, false, false><<<grid, kThreads, 0, st>>>(a);
     }
     check_w4("gemm");
 }

@@ -164,6 +164,14 @@ private:
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    uint16_t* sm86_wb_ = nullptr;
+    uint16_t* sm86_xb_ = nullptr;
+    float* sm86_hf_ = nullptr;
+    uint16_t* sm86_h16_ = nullptr;
+    int64_t sm86_wb_elems_ = 0;
+    int64_t sm86_hf_rows_ = 0;
+#endif
     ExpertBufs eb_;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;

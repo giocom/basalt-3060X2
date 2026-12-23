@@ -52,6 +52,14 @@ struct TpRankPf {
     cudaEvent_t copied[2] = {}, done[2] = {}, staged = nullptr, mtp_staged = nullptr, fork_ev = nullptr, moe_done = nullptr;
     void* blas = nullptr;
     void* blas_ws = nullptr;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    uint16_t* sm86_wb = nullptr;
+    uint16_t* sm86_xb = nullptr;
+    float* sm86_hf = nullptr;
+    uint16_t* sm86_h16 = nullptr;
+    int64_t sm86_wb_elems = 0;
+    int64_t sm86_hf_rows = 0;
+#endif
     std::vector<void*> bufs;
     int32_t *bounds1 = nullptr, *blk1 = nullptr;
     int plan_rows = 0;
@@ -180,7 +188,11 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.eb.tok = (int32_t*) a((size_t) P * 4);
     p.eb.dst = (int32_t*) a((size_t) P * 4);
     p.eb.xq_h = p.w.proj;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    p.xq_lat = a(std::max(mx::act_bytes(R, LT), (size_t) R * (size_t) LT * sizeof(uint16_t)));
+#else
     p.xq_lat = a(mx::act_bytes(R, LT));
+#endif
     p.up_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     p.dn_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     p.ids_skip = (int32_t*) a((size_t) P * 4);
@@ -190,6 +202,17 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    {
+        const int64_t max_k = std::max<int64_t>({wide, g.n_ff, E});
+        p.sm86_wb_elems = 8ll * 1024 * 1024;
+        p.sm86_hf_rows = std::min<int64_t>(R, 2048);
+        p.sm86_wb = (uint16_t*) a((size_t) p.sm86_wb_elems * sizeof(uint16_t));
+        p.sm86_xb = (uint16_t*) a((size_t) R * (size_t) max_k * sizeof(uint16_t));
+        p.sm86_hf = (float*) a((size_t) p.sm86_hf_rows * (size_t) std::max<int64_t>(g.n_ff, 1) * sizeof(float));
+        p.sm86_h16 = (uint16_t*) a((size_t) p.sm86_hf_rows * (size_t) std::max<int64_t>(g.n_ff, 1) * sizeof(uint16_t));
+    }
+#endif
     if (sp) {
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
@@ -259,6 +282,10 @@ inline void free_rank_pf(TpRankPf& p) {
     p.bufs.clear();
     if (p.staging) cudaFree(p.staging);
     p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    p.sm86_wb = nullptr, p.sm86_xb = nullptr, p.sm86_hf = nullptr, p.sm86_h16 = nullptr;
+    p.sm86_wb_elems = 0, p.sm86_hf_rows = 0;
+#endif
     p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_iq = nullptr, p.sp_idx_pack = nullptr, p.sp_peer_ab = nullptr,
     p.sp_ab_send = nullptr;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
@@ -280,7 +307,83 @@ inline mx::Product one_pf(const TpRankPf& p, const Mx8& m, const void* act, int 
     return pr;
 }
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+inline void mx8_gemm_bf16_pf(TpRankPf& p, const Mx8& m, const uint16_t* xb, int rows, float* y, int64_t ld_y,
+                             cudaStream_t st) {
+    const int64_t max_r = std::max<int64_t>(1, p.sm86_wb_elems / m.K);
+    const size_t row_bytes = (size_t) (m.K >> 7) * 132u;
+    const cublasHandle_t h = (cublasHandle_t) p.blas;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, p.blas_ws, kBlasWorkspace);
+    const float one = 1.0f, zero = 0.0f;
+    for (int64_t r0 = 0; r0 < m.rows; r0 += max_r) {
+        const int64_t sr = std::min(max_r, m.rows - r0);
+        mxfp8_to_bf16(m.w + (size_t) r0 * row_bytes, p.sm86_wb, sr, m.K, st);
+        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) sr, rows, (int) m.K, &one, p.sm86_wb,
+                                              CUDA_R_16BF, (int) m.K, xb, CUDA_R_16BF, (int) m.K, &zero, y + r0,
+                                              CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (e != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("mistral5 tensor-mode prompt mx8 bf16: cuBLAS " + std::to_string((int) e));
+    }
+}
+
+inline void mlp_bf16_pf(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const uint16_t* xb_in,
+                        int rows, float* y, cudaStream_t st) {
+    const int step = (int) std::max<int64_t>(1, p.sm86_hf_rows);
+    for (int r0 = 0; r0 < rows; r0 += step) {
+        const int sn = std::min(step, rows - r0);
+        mx8_gemm_bf16_pf(p, up, xb_in + (size_t) r0 * (size_t) up.K, sn, p.sm86_hf, up.rows, st);
+        relu2_to_bf16(p.sm86_hf, p.sm86_h16, (int64_t) sn * up.rows, mod.local_geo().clamp, st);
+        mx8_gemm_bf16_pf(p, down, p.sm86_h16, sn, y + (size_t) r0 * (size_t) down.rows, down.rows, st);
+    }
+}
+
+inline void run_tp_experts_sm86(const Geometry& g, TpRankPf& p, const ExpertBufs& eb, int l, int nr, float* out,
+                                cudaStream_t st, bool colmajor_dn) {
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const int64_t P = (int64_t) nr * g.n_used;
+    bk::moe_sort(p.ids_mine, nr, g.n_used, NE, eb.sort_scr, eb.bounds, eb.tok, eb.dst, nullptr, st);
+    w4bf16_plan_blocks(eb.bounds, NE, eb.blk, st);
+    W4Bf16Args up;
+    up.w_ptrs = p.up_ptrs + (size_t) l * NE;
+    up.n = NE;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.x_bf16 = static_cast<const uint16_t*>(p.xq_lat);
+    up.bounds = eb.bounds;
+    up.blk_off = eb.blk;
+    up.blocks = w4bf16_max_blocks(P, NE);
+    up.ids = eb.tok;
+    up.dst_bf16 = static_cast<uint16_t*>(eb.xq_h);
+    up.ld_dst = F;
+    up.clamp = g.clamp;
+    w4bf16_gemm(up, st);
+
+    W4Bf16Args dn;
+    dn.w_ptrs = p.dn_ptrs + (size_t) l * NE;
+    dn.n = NE;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.x_bf16 = static_cast<const uint16_t*>(eb.xq_h);
+    dn.bounds = eb.bounds;
+    dn.blk_off = eb.blk;
+    dn.blocks = up.blocks;
+    dn.dst_ids = eb.dst;
+    dn.dst_f32 = out;
+    dn.ld_dst = LT;
+    dn.colmajor_w = colmajor_dn;
+    w4bf16_gemm(dn, st);
+}
+#endif
+
 inline void mx8_pf_act(TpRankPf& p, const Mx8& m, const void* act, int rows, float* y, cudaStream_t st) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (m.K % 128 == 0 && p.sm86_wb && p.sm86_xb) {
+        mxfp8_planes_to_bf16(act, p.sm86_xb, rows, m.K, st);
+        mx8_gemm_bf16_pf(p, m, p.sm86_xb, rows, y, m.rows, st);
+        return;
+    }
+#endif
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (m.paired) {
         if (!mx::dense_paired_fits(m.K, d))
@@ -299,6 +402,13 @@ inline void mx8_pf_act(TpRankPf& p, const Mx8& m, const void* act, int rows, flo
 }
 
 inline void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (m.K % 128 == 0 && p.sm86_wb && p.sm86_xb) {
+        bk::f32_to_bf16_bulk(x, p.sm86_xb, (int64_t) rows * m.K, st);
+        mx8_gemm_bf16_pf(p, m, p.sm86_xb, rows, y, m.rows, st);
+        return;
+    }
+#endif
     mx::quantize_tokens(x, rows, m.K, m.K, p.xq, st);
     mx8_pf_act(p, m, p.xq, rows, y, st);
 }
@@ -308,6 +418,15 @@ inline void mx8_pf(TpRankPf& p, const Mx8& m, const float* x, int rows, float* y
 inline void gdp_in_pf_act(TpRankPf& p, const Mx8& m, int64_t conv_cols, int64_t out_cols, const void* act, int rows,
                           float* conv_y, float* gate_y, cudaStream_t st) {
     const uint8_t* w_gate = m.w + (size_t) conv_cols * (size_t) (m.K / 128) * 132u;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (m.K % 128 == 0 && p.sm86_wb && p.sm86_xb) {
+        mxfp8_planes_to_bf16(act, p.sm86_xb, rows, m.K, st);
+        const Mx8 mc{m.w, conv_cols, m.K}, mg{w_gate, out_cols, m.K};
+        mx8_gemm_bf16_pf(p, mc, p.sm86_xb, rows, conv_y, conv_cols, st);
+        mx8_gemm_bf16_pf(p, mg, p.sm86_xb, rows, gate_y, out_cols, st);
+        return;
+    }
+#endif
     const mx::DenseOut outs[2] = {{m.w, conv_cols, conv_y, conv_cols}, {w_gate, out_cols, gate_y, out_cols}};
     if (mx::dense_fits(m.K, outs, 2)) {
         mx::dense(outs, 2, m.K, act, rows, false, st);
@@ -320,6 +439,13 @@ inline void gdp_in_pf_act(TpRankPf& p, const Mx8& m, int64_t conv_cols, int64_t 
 
 inline void mlp_pf_act(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const void* act, int rows,
                        float* y, cudaStream_t st) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (up.K % 128 == 0 && down.K % 128 == 0 && p.sm86_wb && p.sm86_xb && p.sm86_hf && p.sm86_h16) {
+        mxfp8_planes_to_bf16(act, p.sm86_xb, rows, up.K, st);
+        mlp_bf16_pf(mod, p, up, down, p.sm86_xb, rows, y, st);
+        return;
+    }
+#endif
     if (mx::dense_relu2_fits(up.K, up.w, up.rows, p.eb.xq_h)) {
         mx::dense_relu2_mxfp8(up.w, up.rows, up.K, act, rows, mod.local_geo().clamp, p.eb.xq_h, st);
     } else {
@@ -347,6 +473,13 @@ inline void mlp_pf_act(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, con
 
 inline void mlp_pf(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const Mx8& down, const float* x, int rows,
                    float* y, cudaStream_t st) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (up.K % 128 == 0 && down.K % 128 == 0 && p.sm86_wb && p.sm86_xb && p.sm86_hf && p.sm86_h16) {
+        bk::f32_to_bf16_bulk(x, p.sm86_xb, (int64_t) rows * up.K, st);
+        mlp_bf16_pf(mod, p, up, down, p.sm86_xb, rows, y, st);
+        return;
+    }
+#endif
     mx::quantize_tokens(x, rows, up.K, up.K, p.xq, st);
     mlp_pf_act(mod, p, up, down, p.xq, rows, y, st);
 }

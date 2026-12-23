@@ -150,7 +150,7 @@ public:
     /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
     /// path's buffers and the rows should be read in decode windows.
     bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
-                  bool& windows, std::string& err);
+                  bool& windows, std::string& err, const float* embeds = nullptr);
 
 private:
     bool begin(int rows, bool& windows, std::string& err);
@@ -354,7 +354,7 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false);
+                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -372,6 +372,7 @@ private:
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    bool prefill_tp2_embeddings(const float* embeds, int n_rows, int64_t pos, std::string& err);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
     Mistral5Model& m_;
