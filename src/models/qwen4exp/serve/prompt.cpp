@@ -248,7 +248,7 @@ int Engine::init_prompt() {
         // fail to launch).  `bytes_needed` is the same count `init` makes.
         // (tensor mode's GEMMs run on half-width products, so their library scratch is smaller)
         const int64_t kHeadroom = tp.active ? (384ll << 20) : (512ll << 20);
-        auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
+        auto own_fits_hr = [&](int64_t c, int64_t headroom, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
             const int64_t sync_bytes = tp_sync_vram_bytes(c);
             for (size_t i = 0; i <= stages.size(); ++i) {
                 const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
@@ -259,7 +259,7 @@ int Engine::init_prompt() {
                 basalt::core::gpu_mem_info(&fb, &tb);
                 const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, tp.active) +
                                      (i == 0 ? sync_bytes : 0);
-                if (need + kHeadroom > (int64_t) fb) {
+                if (need + headroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                     return false;
                 }
@@ -269,12 +269,15 @@ int Engine::init_prompt() {
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
                 const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, tp.ss, c, true) + sync_bytes;
-                if (need + kHeadroom > (int64_t) fb) {
+                if (need + headroom > (int64_t) fb) {
                     dev_out = tp.dev; need_out = need; free_out = (int64_t) fb;
                     return false;
                 }
             }
             return true;
+        };
+        auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
+            return own_fits_hr(c, kHeadroom, dev_out, need_out, free_out);
         };
         int dev = 0;
         int64_t need = 0, fb = 0;
@@ -284,6 +287,18 @@ int Engine::init_prompt() {
                 int d2 = 0;
                 int64_t n2 = 0, f2 = 0;
                 if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
+            }
+            // In TP=2 tight-VRAM setups (e.g. 2x 12 GB at 262K), still step down before tp_sync_alloc so
+            // pf_sync does not allocate an 8192-token mailbox (~100 MiB) and starve the verify arena.
+            if (c == 0 && tp.active) {
+                for (const int64_t tight_hr : {256ll << 20, 192ll << 20, 128ll << 20}) {
+                    for (const int64_t s : kStepChunks) {
+                        int d2 = 0;
+                        int64_t n2 = 0, f2 = 0;
+                        if (s < o.prefill_chunk && own_fits_hr(s, tight_hr, d2, n2, f2)) { c = s; break; }
+                    }
+                    if (c > 0) break;
+                }
             }
             if (c > 0) {
                 basalt::log::warn("basalt serve", "a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
