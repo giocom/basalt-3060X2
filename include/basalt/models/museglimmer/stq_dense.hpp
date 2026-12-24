@@ -48,6 +48,8 @@ enum class StqPromptMode {
     Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+    Int8 = 3,       ///< sm_86 W8A8 INT8 IMMA (cuBLAS CUBLAS_COMPUTE_32I) in Hadamard domain
+    Fp16Blas = 4,   ///< sm_86 lossless PAIR1->FP16 + cuBLAS FP16->FP32 (CUBLAS_COMPUTE_32F) with weight cache
 };
 
 /// Active prompt mode (defaults to Mxfp8All).
@@ -113,5 +115,23 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
+
+// ---- sm_86 TP=2 pipelined INT8 helpers (whole-matrix dequant cache + overlapped All-Reduce) --------------------------
+bool stq_prompt_i8_gate_silu(const StqDenseMat& gate, const float* x, const float* norm_w, float eps,
+                             float* y_silu, int M, void* stream);
+bool stq_prompt_i8_up_mul_down_in(const StqDenseMat& up, const float* x, const float* norm_w, float eps,
+                                  const float* silu_g, const uint16_t* down_suh,
+                                  int8_t* down_i8, float* down_sc, int M, const StqPromptScratch& sc, void* stream);
+bool stq_prompt_i8_gemm_prequant(const StqDenseMat& m, const int8_t* a_i8, const float* a_sc,
+                                 float* y, int64_t ld_y, int M, void* stream);
+
+// ---- sm_86 TP=2 pipelined lossless FP16->FP32 cuBLAS helpers (exact PAIR1 codebook + CUBLAS_COMPUTE_32F) ------------
+bool stq_prompt_f16b_gate_silu(const StqDenseMat& gate, const float* x, const float* norm_w, float eps,
+                               float* y_silu, int M, void* stream);
+bool stq_prompt_f16b_up_mul_down_in(const StqDenseMat& up, const float* x, const float* norm_w, float eps,
+                                    const float* silu_g, const uint16_t* down_suh,
+                                    uint16_t* down_f16, float* down_sc, int M, void* stream);
+bool stq_prompt_f16b_gemm_prepped(const StqDenseMat& m, const uint16_t* a_f16, const float* a_sc,
+                                  float* y, int64_t ld_y, int M, void* stream);
 
 }  // namespace basalt::models::museglimmer

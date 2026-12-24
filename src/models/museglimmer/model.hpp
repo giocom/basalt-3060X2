@@ -164,6 +164,14 @@ private:
                            core::LoadPlan& reads, int file, Mat& out0, Mat& out1,
                            std::vector<uint8_t>& scratch_src, std::vector<uint8_t>& scratch_r0,
                            std::vector<uint8_t>& scratch_r1, std::string& err);
+    bool tp_load_stq_row_shard(const std::string& name, int64_t full_rows, int64_t K, int64_t r0, int64_t nr, int rank,
+                               core::LoadPlan& reads, int file, StqMat& out, std::string& err);
+    bool tp_load_stq_qgkv_shard(const std::string& name, int64_t qd, int64_t kd, int64_t E, int rank,
+                                core::LoadPlan& reads, int file, StqMat& out, std::string& err);
+    bool tp_load_stq_col_shard(const std::string& name, int64_t rows, int64_t K,
+                               StqMat& out0, StqMat& out1,
+                               std::vector<uint8_t>& scratch_src, std::vector<uint8_t>& scratch_r0,
+                               std::vector<uint8_t>& scratch_r1, std::string& err);
     model::Result tp_fit(int64_t want, uint64_t vision_extra);
     std::string tp_report(size_t card) const;
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load

@@ -451,6 +451,207 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
     const bool can_slice_kv_i8 =
         skip_last_tail && (2 * kd >= 256) && ((2 * kd) & 127) == 0 && ((2 * qd) & 127) == 0 && E >= 256 && E <= 8192;
 
+    if (m.pack().has_stq) {
+        const StqPromptMode smode = stq_prompt_mode();
+        const bool stq_pipelined_blas =
+            (smode == StqPromptMode::Fp16Blas || smode == StqPromptMode::Int8) && m.tp_link() == TpLink::P2P &&
+            rows >= 512 && rowsA >= 128 && rowsB >= 128 &&
+            qp_bytes_ >= half_bf16 && att_bytes_ >= half_bf16 &&
+            qg_bytes_ >= (size_t) rows * (size_t) F &&
+            (size_t) std::max(rowsA, rowsB) * (size_t) F <= (size_t) kChunk * (size_t) E;
+        if (stq_pipelined_blas) {
+            const bool use_f16b = (smode == StqPromptMode::Fp16Blas);
+            uint16_t* const f16_down = stq_.hi_down;
+            int8_t* const i8_down = reinterpret_cast<int8_t*>(qg_);
+            float* const i8_down_sc = gsd_;
+            const auto run_qgkv = [&](int l, int r0, int nr, bool kv_only) {
+                const LayerWeights& wl = m.layer(l, rank);
+                stq_rms_norm_f32(x_ + (size_t) r0 * E, wl.attn_norm, rg.rms_eps, nr, E, tmp_ + (size_t) r0 * E, st);
+                if (kv_only) {
+                    StqDenseMat kv = dense_of(wl.stq_qgkv);
+                    kv.trellis += (size_t) (2 * qd / 32) * (size_t) (E / 16) * 4u * (size_t) kv.rate_n;
+                    kv.svh += 2 * qd;
+                    kv.rows = 2 * kd;
+                    stq_prompt_gemm(kv, tmp_ + (size_t) r0 * E, false, qg_ + (size_t) r0 * (2 * kd), 2 * kd, nr, stq_, st);
+                } else {
+                    stq_prompt_gemm(dense_of(wl.stq_qgkv), tmp_ + (size_t) r0 * E, false, qg_ + (size_t) r0 * QG, QG, nr, stq_, st);
+                }
+            };
+            run_qgkv(0, 0, rows, false);
+            for (int l = 0; l < rg.n_layers; ++l) {
+                const LayerWeights& w = m.layer(l, rank);
+                const LayerShape& s = w.sh;
+                if (skip_last_tail && l == rg.n_layers - 1) {
+                    Prep p;
+                    p.q = nullptr, p.k = qg_, p.v = qg_ + kd, p.ldk = p.ldv = 2 * kd, p.pos = pos;
+                    p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+                    p.kv_type = m.layer_kv_type(l);
+                    p.q_out = nullptr;
+                    p.kv.c[0] = caches[(size_t) l];
+                    attn_prep(p, rows, st);
+                    break;
+                }
+                Prep p;
+                p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+                p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+                p.kv_type = m.layer_kv_type(l);
+                p.q_out = qp_;
+                p.kv.c[0] = caches[(size_t) l];
+                attn_prep(p, rows, st);
+
+                AttnPrompt a;
+                a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+                a.kv = caches[(size_t) l];
+                a.out = att_;
+                attn_prompt(a, rows, st);
+
+                // Copy att_ -> qg_ so bf16_send_o (att_) cannot clobber Half B O_proj input
+                cudaMemcpyAsync(qg_, att_, (size_t) rows * (size_t) qd * sizeof(float), cudaMemcpyDeviceToDevice, st);
+
+                // O_proj pipelined AR: RS hidden behind O_proj Half B (cached w.stq_o!), AG hidden behind add_norm + gate Half B!
+                allreduce(
+                    rank, tmp_, rows, E, st, /*use_att_send=*/false,
+                    [&](int r0, int nr) {
+                        stq_prompt_gemm(dense_of(w.stq_o), qg_ + (size_t) r0 * qd, false, tmp_ + (size_t) r0 * E, E, nr, stq_, st);
+                    },
+                    [&](int ob, int nb) {
+                        add_norm(x_ + (size_t) ob * E, tmp_ + (size_t) ob * E, w.post_attn, rg.post_eps, nb, E, st);
+                        const bool ok = use_f16b
+                            ? stq_prompt_f16b_gate_silu(dense_of(w.stq_gate), x_ + (size_t) ob * E, w.ffn_norm, rg.rms_eps, mlp_, nb, st)
+                            : stq_prompt_i8_gate_silu(dense_of(w.stq_gate), x_ + (size_t) ob * E, w.ffn_norm, rg.rms_eps, mlp_, nb, st);
+                        if (!ok) throw std::runtime_error("museglimmer prompt: stq gate Half B failed");
+                    });
+
+                // Half A post-attn + gate (hits cached w.stq_gate -> 0 re-dequant!); silu(gate_A) -> tmp_
+                add_norm(x_ + (size_t) offA * E, tmp_ + (size_t) offA * E, w.post_attn, rg.post_eps, rowsA, E, st);
+                {
+                    const bool ok = use_f16b
+                        ? stq_prompt_f16b_gate_silu(dense_of(w.stq_gate), x_ + (size_t) offA * E, w.ffn_norm, rg.rms_eps, tmp_, rowsA, st)
+                        : stq_prompt_i8_gate_silu(dense_of(w.stq_gate), x_ + (size_t) offA * E, w.ffn_norm, rg.rms_eps, tmp_, rowsA, st);
+                    if (!ok) throw std::runtime_error("museglimmer prompt: stq gate Half A failed");
+                }
+
+                // up * silu(gate) -> Hadamard + down_in (Half B caches w.stq_up -> Half A hits cache!)
+                if (use_f16b) {
+                    if (!stq_prompt_f16b_up_mul_down_in(dense_of(w.stq_up), x_ + (size_t) offB * E, w.ffn_norm, rg.rms_eps,
+                                                        mlp_, w.stq_down.suh(), f16_down + (size_t) offB * F, i8_down_sc + offB,
+                                                        rowsB, st) ||
+                        !stq_prompt_f16b_up_mul_down_in(dense_of(w.stq_up), x_ + (size_t) offA * E, w.ffn_norm, rg.rms_eps,
+                                                        tmp_, w.stq_down.suh(), f16_down + (size_t) offA * F, i8_down_sc + offA,
+                                                        rowsA, st))
+                        throw std::runtime_error("museglimmer prompt: stq f16b up*silu failed");
+                } else {
+                    if (!stq_prompt_i8_up_mul_down_in(dense_of(w.stq_up), x_ + (size_t) offB * E, w.ffn_norm, rg.rms_eps,
+                                                      mlp_, w.stq_down.suh(), i8_down + (size_t) offB * F, i8_down_sc + offB,
+                                                      rowsB, stq_, st) ||
+                        !stq_prompt_i8_up_mul_down_in(dense_of(w.stq_up), x_ + (size_t) offA * E, w.ffn_norm, rg.rms_eps,
+                                                      tmp_, w.stq_down.suh(), i8_down + (size_t) offA * F, i8_down_sc + offA,
+                                                      rowsA, stq_, st))
+                        throw std::runtime_error("museglimmer prompt: stq i8 up*silu failed");
+                }
+
+                // FFN_down pipelined AR: RS hidden behind down Half B (cached w.stq_down!), AG hidden behind ffn_end + next.qgkv Half B!
+                allreduce(
+                    rank, mlp_, rows, E, st, /*use_att_send=*/true,
+                    [&](int r0, int nr) {
+                        const bool ok = use_f16b
+                            ? stq_prompt_f16b_gemm_prepped(dense_of(w.stq_down), f16_down + (size_t) r0 * F, i8_down_sc + r0,
+                                                           mlp_ + (size_t) r0 * E, E, nr, st)
+                            : stq_prompt_i8_gemm_prequant(dense_of(w.stq_down), i8_down + (size_t) r0 * F, i8_down_sc + r0,
+                                                          mlp_ + (size_t) r0 * E, E, nr, st);
+                        if (!ok) throw std::runtime_error("museglimmer prompt: stq down failed");
+                    },
+                    [&](int ob, int nb) {
+                        FfnEnd fe;
+                        fe.x = x_ + (size_t) ob * E, fe.mlp = mlp_ + (size_t) ob * E;
+                        fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                        ffn_end(fe, nb, E, st);
+                        if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) ob * E, l, nb, E, st);
+                        if (l + 1 < rg.n_layers) {
+                            run_qgkv(l + 1, ob, nb, skip_last_tail && (l + 1 == rg.n_layers - 1));
+                        }
+                    });
+
+                // Half A ffn_end + next.qgkv (hits cached wn.stq_qgkv -> 0 re-dequant!)
+                {
+                    FfnEnd fe;
+                    fe.x = x_ + (size_t) offA * E, fe.mlp = mlp_ + (size_t) offA * E;
+                    fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                    ffn_end(fe, rowsA, E, st);
+                    if (m.cvec().covers(l)) m.cvec().apply(x_ + (size_t) offA * E, l, rowsA, E, st);
+                }
+                if (l + 1 < rg.n_layers) {
+                    run_qgkv(l + 1, offA, rowsA, skip_last_tail && (l + 1 == rg.n_layers - 1));
+                }
+                if (rank == 0) {
+                    for (int j = 0; j < kTaps; ++j)
+                        if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+                }
+            }
+            return;
+        }
+        // Single-pass full-chunk M=rows STQ path (FP16 override, non-P2P, or small chunks rows < 512):
+        for (int l = 0; l < rg.n_layers; ++l) {
+            const LayerWeights& w = m.layer(l, rank);
+            const LayerShape& s = w.sh;
+            stq_rms_norm_f32(x_, w.attn_norm, rg.rms_eps, rows, E, tmp_, st);
+            if (skip_last_tail && l == rg.n_layers - 1) {
+                StqDenseMat kv = dense_of(w.stq_qgkv);
+                kv.trellis += (size_t) (2 * qd / 32) * (size_t) (E / 16) * 4u * (size_t) kv.rate_n;
+                kv.svh += 2 * qd;
+                kv.rows = 2 * kd;
+                stq_prompt_gemm(kv, tmp_, false, qg_, 2 * kd, rows, stq_, st);
+                Prep p;
+                p.q = nullptr;
+                p.k = qg_;
+                p.v = qg_ + kd;
+                p.ldk = p.ldv = 2 * kd;
+                p.pos = pos;
+                p.q_scale = rg.q_scale / std::sqrt((float) rg.hd);
+                p.rope = w.rope;
+                p.eps = rg.rms_eps;
+                p.sh = s;
+                p.kv_type = m.layer_kv_type(l);
+                p.q_out = nullptr;
+                p.kv.c[0] = caches[(size_t) l];
+                attn_prep(p, rows, st);
+                break;
+            }
+            stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+            Prep p;
+            p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+            p.q_scale = rg.q_scale / std::sqrt((float) rg.hd), p.rope = w.rope, p.eps = rg.rms_eps, p.sh = s;
+            p.kv_type = m.layer_kv_type(l);
+            p.q_out = qp_;
+            p.kv.c[0] = caches[(size_t) l];
+            attn_prep(p, rows, st);
+
+            AttnPrompt a;
+            a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l);
+            a.kv = caches[(size_t) l];
+            a.out = att_;
+            attn_prompt(a, rows, st);
+
+            stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
+            allreduce(rank, tmp_, rows, E, st, /*use_att_send=*/false, nullptr, nullptr);
+            add_norm(x_, tmp_, w.post_attn, rg.post_eps, rows, E, st);
+
+            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down),
+                                x_, w.ffn_norm, rg.rms_eps, mlp_, E, rows, stq_, st);
+            allreduce(rank, mlp_, rows, E, st, /*use_att_send=*/true, nullptr, nullptr);
+
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+            ffn_end(fe, rows, E, st);
+            if (m.cvec().covers(l)) m.cvec().apply(x_, l, rows, E, st);
+            if (rank == 0) {
+                for (int j = 0; j < kTaps; ++j)
+                    if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+            }
+        }
+        return;
+    }
+
     const bool use_fast_i8 =
         fp4d::sm86_i8_active() && m.tp_link() == TpLink::P2P &&
         rows >= 512 && rowsA >= 128 && rowsB >= 128 &&

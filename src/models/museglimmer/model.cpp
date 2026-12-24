@@ -418,29 +418,71 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         for (int l = 0; l < g.n_layers; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
             const uint64_t before = weight_bytes_;
+            auto is_stq = [&](const std::string& n) {
+                int rn = 0;
+                const TensorRef* t = pack_.find(n + ".weight");
+                return t && stq_pair_type(t->type, rn);
+            };
+            const bool qgkv_stq = is_stq(b + "attn_qgkv");
+            const bool o_stq = is_stq(b + "attn_output");
+            const bool gate_stq = is_stq(b + "ffn_gate");
+            const bool up_stq = is_stq(b + "ffn_up");
+            const bool down_stq = is_stq(b + "ffn_down");
+            if (gate_stq != up_stq || gate_stq != down_stq)
+                return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
+            if (pack_.has_stq && !(qgkv_stq && o_stq && gate_stq))
+                return fail(b + ": TP=2 STQ packs require all layer projections to be STQ_PAIR1");
             for (int r = 0; r < 2; ++r) {
                 LayerWeights& w = tp_layers_[r][(size_t) l];
                 w.sh = tp_geo_.shape(l);
                 w.rope = w.sh.window > 0 ? rope_swa_[(size_t) r] : rope_full_;
-                if (!tp_load_qgkv_shard(b + "attn_qgkv", qd, kd, E, r, reads, file, w.qgkv, err) ||
-                    !tp_load_row_shard(b + "ffn_gate", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.gate, err) ||
-                    !tp_load_row_shard(b + "ffn_up", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.up, err))
-                    return fail(err);
+                if (qgkv_stq) {
+                    if (!tp_load_stq_qgkv_shard(b + "attn_qgkv", qd, kd, E, r, reads, file, w.stq_qgkv, err)) return fail(err);
+                } else {
+                    if (!tp_load_qgkv_shard(b + "attn_qgkv", qd, kd, E, r, reads, file, w.qgkv, err)) return fail(err);
+                }
+                if (gate_stq) {
+                    if (!tp_load_stq_row_shard(b + "ffn_gate", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.stq_gate, err) ||
+                        !tp_load_stq_row_shard(b + "ffn_up", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.stq_up, err))
+                        return fail(err);
+                } else {
+                    if (!tp_load_row_shard(b + "ffn_gate", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.gate, err) ||
+                        !tp_load_row_shard(b + "ffn_up", g.n_ff, E, r * ff_h, ff_h, r, reads, file, w.up, err))
+                        return fail(err);
+                }
                 load_dev_ = tp_devs_[r];
                 if (!(w.attn_norm = norm(b + "attn_norm.weight", true, err)) ||
                     !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
                     !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) ||
                     !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
                     return fail(err);
-                if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
-                    !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+                if (!gate_stq || pack_.find(b + "ffn_gate.input_scale")) {
+                    if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
+                }
+                if (!down_stq || pack_.find(b + "ffn_down.input_scale")) {
+                    if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
+                }
+            }
+            if (o_stq) {
+                if (!tp_load_stq_col_shard(b + "attn_output", E, qd,
+                                           tp_layers_[0][(size_t) l].stq_o, tp_layers_[1][(size_t) l].stq_o,
+                                           sc_src, sc_r0, sc_r1, err))
+                    return fail(err);
+            } else {
+                if (!tp_load_col_shard(b + "attn_output", E, qd, reads, file,
+                                       tp_layers_[0][(size_t) l].o, tp_layers_[1][(size_t) l].o, sc_src, sc_r0, sc_r1, err))
                     return fail(err);
             }
-            if (!tp_load_col_shard(b + "attn_output", E, qd, reads, file,
-                                   tp_layers_[0][(size_t) l].o, tp_layers_[1][(size_t) l].o, sc_src, sc_r0, sc_r1, err) ||
-                !tp_load_col_shard(b + "ffn_down", E, g.n_ff, reads, file,
-                                   tp_layers_[0][(size_t) l].down, tp_layers_[1][(size_t) l].down, sc_src, sc_r0, sc_r1, err))
-                return fail(err);
+            if (down_stq) {
+                if (!tp_load_stq_col_shard(b + "ffn_down", E, g.n_ff,
+                                           tp_layers_[0][(size_t) l].stq_down, tp_layers_[1][(size_t) l].stq_down,
+                                           sc_src, sc_r0, sc_r1, err))
+                    return fail(err);
+            } else {
+                if (!tp_load_col_shard(b + "ffn_down", E, g.n_ff, reads, file,
+                                       tp_layers_[0][(size_t) l].down, tp_layers_[1][(size_t) l].down, sc_src, sc_r0, sc_r1, err))
+                    return fail(err);
+            }
             layers_[(size_t) l] = tp_layers_[0][(size_t) l];
             layer_bytes_.push_back(weight_bytes_ - before);
         }
@@ -488,7 +530,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     if (pack_.has_stq) {
-        for (int c = 0; c < cut_.cards(); ++c) {
+        for (int c = 0; c < num_cards(); ++c) {
             const core::OnDevice on(device_of(c));
             stq_dense_prepare_device();
         }
