@@ -391,6 +391,75 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
     }
 }
 
+
+// Paired 2-band specialization for NT == 1: processes an adjacent pair-major band pair (band 2p and 2p+1, `tile` bytes
+// apart) together so `bctl`/`bshr`/`q512_0`/`q512_1` are shared across both bands and two independent PAIR1 decode
+// chains hide `vpmulld` + `half_signed_from_raw_512` latency on Cascade Lake (100% bit-exact with single-band).
+template<int SH>
+STQ512_FORCEINLINE void accum_band_pair512_split_nt1(const OddTables512& tb, const StqPair& p, const uint8_t* blk_base,
+                                                     size_t tile, size_t tile_stride, const __m512i (&q512_0)[8][1],
+                                                     const __m512i (&q512_1)[8][1], const Exl3Act* a0, int b,
+                                                     __m256 (&faccA)[2], __m256 (&faccB)[2]) {
+    const uint32_t m1_raw = p.rot == 19 ? ((p.mask1 >> 16) | (p.mask1 << 16)) : p.mask1;
+    const __m512i v_mult = _mm512_set1_epi32((int) p.mult);
+    const __m512i v_m0 = _mm512_set1_epi32((int) (p.mask0 & 0x0fff0fffu));
+    const __m512i v_m1 = _mm512_set1_epi32((int) (m1_raw & 0x0fff0fffu));
+    __m256 blkA[8], blkB[8];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (int g = 0; g < 8; ++g) {
+        const OddGroup512& gr = tb.g[g];
+        const __m512i bctl = _mm512_load_si512((const __m512i*) gr.bctl);
+        const __m512i bshr = _mm512_load_si512((const __m512i*) gr.bshr);
+        const int off0 = gr.boff0, off1 = gr.boff1;
+        const bool wrap = (g == 0 && (off0 < 0 || (SH == 1 && off1 < 0)));
+        __m256 sumA = _mm256_setzero_ps(), sumB = _mm256_setzero_ps();
+        auto run_kh = [&](bool do_wrap) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+            for (int kh = 0; kh < 4; ++kh) {
+                __m512i accA0 = _mm512_setzero_si512(), accA1 = _mm512_setzero_si512();
+                __m512i accB0 = _mm512_setzero_si512(), accB1 = _mm512_setzero_si512();
+                for (int dk = 0; dk < 2; ++dk) {
+                    const int k = 2 * kh + dk;
+                    const uint8_t* tp0 = blk_base + (size_t) k * tile_stride;
+                    const uint8_t* tp1 = tp0 + tile;
+                    __m512i sA0, sA1, sB0, sB1;
+                    decode16_split_s01_512(extract16_512(load_pair_v512<SH>(tp0, tile, off0, off1, do_wrap), bctl, bshr),
+                                           v_mult, v_m0, v_m1, sA0, sA1);
+                    decode16_split_s01_512(extract16_512(load_pair_v512<SH>(tp1, tile, off0, off1, do_wrap), bctl, bshr),
+                                           v_mult, v_m0, v_m1, sB0, sB1);
+                    const __m512i qk0 = q512_0[k][0], qk1 = q512_1[k][0];
+                    accA0 = stq_dpwssd_512(accA0, sA0, qk0);
+                    accA1 = stq_dpwssd_512(accA1, sA1, qk1);
+                    accB0 = stq_dpwssd_512(accB0, sB0, qk0);
+                    accB1 = stq_dpwssd_512(accB1, sB1, qk1);
+                }
+                const __m512i totA = _mm512_add_epi32(accA0, accA1);
+                const __m512i totB = _mm512_add_epi32(accB0, accB1);
+                const __m256i s256A = _mm256_add_epi32(_mm512_castsi512_si256(totA), _mm512_extracti64x4_epi64(totA, 1));
+                const __m256i s256B = _mm256_add_epi32(_mm512_castsi512_si256(totB), _mm512_extracti64x4_epi64(totB, 1));
+                sumA = _mm256_add_ps(sumA, _mm256_cvtepi32_ps(s256A));
+                sumB = _mm256_add_ps(sumB, _mm256_cvtepi32_ps(s256B));
+            }
+        };
+        if (!wrap) run_kh(false);
+        else run_kh(true);
+        blkA[g] = sumA;
+        blkB[g] = sumB;
+    }
+    __m256 s0, s1;
+    const __m256 d = _mm256_set1_ps(a0->d[b] * kInvBlockScale512);
+    reduce8_f32_512(blkA, s0, s1);
+    faccA[0] = _mm256_fmadd_ps(s0, d, faccA[0]);
+    faccA[1] = _mm256_fmadd_ps(s1, d, faccA[1]);
+    reduce8_f32_512(blkB, s0, s1);
+    faccB[0] = _mm256_fmadd_ps(s0, d, faccB[0]);
+    faccB[1] = _mm256_fmadd_ps(s1, d, faccB[1]);
+}
+
 template<int NT>
 STQ512_FORCEINLINE void prep_block_q512(const Exl3Act* const* a, int b, __m512i (&q512)[8][NT]) {
     for (int k = 0; k < 8; ++k) {
@@ -451,9 +520,20 @@ void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, 
             if constexpr (NT <= 3) {
                 __m512i q512_0[8][NT], q512_1[8][NT];
                 prep_block_q512_split<NT>(a, b, q512_0, q512_1);
-                for (int j = 0; j < n_bands; ++j)
-                    accum_band_block512_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, q512_0, q512_1,
-                                                      a, b, facc[j]);
+                if constexpr (NT == 1) {
+                    if ((n_bands & 1) == 0) {
+                        for (int j = 0; j < n_bands; j += 2)
+                            accum_band_pair512_split_nt1<SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, q512_0,
+                                                             q512_1, a[0], b, facc[j][0], facc[j + 1][0]);
+                    } else {
+                        accum_band_block512_split<1, SH>(tb, p, band_base[0] + blk_off, tile, tile_stride, q512_0,
+                                                         q512_1, a, b, facc[0]);
+                    }
+                } else {
+                    for (int j = 0; j < n_bands; ++j)
+                        accum_band_block512_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, q512_0,
+                                                          q512_1, a, b, facc[j]);
+                }
             } else {
                 __m512i q512[8][NT];
                 prep_block_q512<NT>(a, b, q512);

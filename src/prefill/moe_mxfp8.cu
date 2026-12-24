@@ -2,12 +2,16 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 
 #include "basalt/log.hpp"
 
@@ -938,6 +942,242 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     ck("write_table");
 }
 
+
+namespace {
+
+__device__ __forceinline__ float e4m3_byte_to_f32_safe(uint8_t b) {
+    if ((b & 0x7fu) == 0x7fu) return 0.0f;
+    return __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) b, __NV_E4M3));
+}
+
+__device__ __forceinline__ float ue8m0_valid_scale_f32(uint8_t u) {
+    return (u == 0u || u == 255u) ? 0.0f : __uint_as_float((unsigned) u << 23);
+}
+
+// Dequantizes [N_cur x w_cols] block_mxfp8 weight rows starting at row n0 into BF16 [N_cur x w_cols].
+// Each block_mxfp8 holds 4 UE8M0 scales + 128 E4M3 codes (132 bytes). E4M3 * UE8M0 fits losslessly in BF16.
+__global__ void dequant_mxfp8_w_bf16_kernel(const uint8_t* __restrict__ w_src, int64_t n0, int64_t N_cur,
+                                            int64_t w_cols, __nv_bfloat16* __restrict__ dst) {
+    const int64_t row = (int64_t) blockIdx.y;
+    const int64_t g = (int64_t) blockIdx.x * (blockDim.x >> 5) + (int64_t) (threadIdx.x >> 5);
+    const int64_t gpr = w_cols >> 7;
+    if (row >= N_cur || g >= gpr) return;
+    const int lane = threadIdx.x & 31;
+    const size_t row_bytes = (size_t) gpr * kBlockBytes;
+    const uint8_t* blk = w_src + (size_t) (n0 + row) * row_bytes + (size_t) g * kBlockBytes;
+    const uint8_t u = blk[lane >> 3];
+    const float sc = ue8m0_valid_scale_f32(u);
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(blk + 4 + (lane << 2));
+    const float v0 = e4m3_byte_to_f32_safe((uint8_t) (packed & 0xffu)) * sc;
+    const float v1 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 8) & 0xffu)) * sc;
+    const float v2 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 16) & 0xffu)) * sc;
+    const float v3 = e4m3_byte_to_f32_safe((uint8_t) (packed >> 24)) * sc;
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+    uint2 out_w;
+    out_w.x = *reinterpret_cast<const unsigned*>(&b01);
+    out_w.y = *reinterpret_cast<const unsigned*>(&b23);
+    *reinterpret_cast<uint2*>(dst + row * w_cols + (g << 7) + (lane << 2)) = out_w;
+}
+
+// Dequantizes [M_cur x w_cols] MXFP8 activation planes (rows [b0 + m0, b0 + m0 + M_cur), optionally via ids) to BF16.
+__global__ void dequant_mxfp8_a_bf16_kernel(const uint8_t* __restrict__ a_codes, const uint8_t* __restrict__ a_scales,
+                                            const int32_t* __restrict__ ids, int64_t row_base, int64_t M_cur,
+                                            int64_t w_cols, __nv_bfloat16* __restrict__ dst) {
+    const int64_t m = (int64_t) blockIdx.y;
+    const int64_t g = (int64_t) blockIdx.x * (blockDim.x >> 5) + (int64_t) (threadIdx.x >> 5);
+    const int64_t gpr = w_cols >> 7;
+    if (m >= M_cur || g >= gpr) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t src_row = ids ? (int64_t) ids[row_base + m] : (row_base + m);
+    const uint8_t u = a_scales[src_row * (w_cols >> 5) + (g << 2) + (lane >> 3)];
+    const float sc = ue8m0_valid_scale_f32(u);
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(a_codes + src_row * w_cols + (g << 7) + (lane << 2));
+    const float v0 = e4m3_byte_to_f32_safe((uint8_t) (packed & 0xffu)) * sc;
+    const float v1 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 8) & 0xffu)) * sc;
+    const float v2 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 16) & 0xffu)) * sc;
+    const float v3 = e4m3_byte_to_f32_safe((uint8_t) (packed >> 24)) * sc;
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+    uint2 out_w;
+    out_w.x = *reinterpret_cast<const unsigned*>(&b01);
+    out_w.y = *reinterpret_cast<const unsigned*>(&b23);
+    *reinterpret_cast<uint2*>(dst + m * w_cols + (g << 7) + (lane << 2)) = out_w;
+}
+
+// Scatters [M_cur x N_cur] FP32 rows from C_tmp to dst[dst_ids[row_base + m] * ld_dst + n0].
+__global__ void scatter_f32_rows_kernel(const float* __restrict__ src, const int32_t* __restrict__ dst_ids,
+                                        int64_t row_base, int64_t M_cur, int64_t N_cur, int64_t n0,
+                                        float* __restrict__ dst, int64_t ld_dst) {
+    const int64_t m = (int64_t) blockIdx.y;
+    const int64_t col4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    if (m >= M_cur || col4 >= N_cur) return;
+    const int64_t drow = (int64_t) dst_ids[row_base + m];
+    *reinterpret_cast<float4*>(dst + drow * ld_dst + n0 + col4) =
+        *reinterpret_cast<const float4*>(src + m * N_cur + col4);
+}
+
+struct Sm86Mxfp8BlasCtx {
+    std::mutex mu;
+    cublasHandle_t h = nullptr;
+    void* blas_ws = nullptr;
+    __nv_bfloat16* w_buf = nullptr;
+    __nv_bfloat16* a_buf = nullptr;
+    float* c_buf = nullptr;
+    size_t w_cap_elems = 0;
+    size_t a_cap_elems = 0;
+    size_t c_cap_elems = 0;
+    bool failed = false;
+
+    bool init() {
+        if (failed) return false;
+        if (h) return true;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+            failed = true;
+            return false;
+        }
+        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);
+        constexpr size_t kWs = 4u << 20;
+        if (cudaMalloc(&blas_ws, kWs) == cudaSuccess) {
+            cublasSetWorkspace(h, blas_ws, kWs);
+        } else {
+            cudaGetLastError();
+            blas_ws = nullptr;
+        }
+        // Try 16 MiB W + 12 MiB A + 8 MiB C = 36 MiB; fall back to half if VRAM is tight.
+        const size_t tries[2][3] = {
+            {8u << 20, 6u << 20, 2u << 20},
+            {4u << 20, 3u << 20, 1u << 20},
+        };
+        for (int t = 0; t < 2; ++t) {
+            if (cudaMalloc(&w_buf, tries[t][0] * sizeof(__nv_bfloat16)) == cudaSuccess &&
+                cudaMalloc(&a_buf, tries[t][1] * sizeof(__nv_bfloat16)) == cudaSuccess &&
+                cudaMalloc(&c_buf, tries[t][2] * sizeof(float)) == cudaSuccess) {
+                w_cap_elems = tries[t][0];
+                a_cap_elems = tries[t][1];
+                c_cap_elems = tries[t][2];
+                return true;
+            }
+            cudaGetLastError();
+            if (w_buf) { cudaFree(w_buf); w_buf = nullptr; }
+            if (a_buf) { cudaFree(a_buf); a_buf = nullptr; }
+            if (c_buf) { cudaFree(c_buf); c_buf = nullptr; }
+        }
+        failed = true;
+        return false;
+    }
+};
+
+Sm86Mxfp8BlasCtx g_sm86_blas[64];
+
+bool sm86_mxfp8_cublas_enabled(int dev) {
+    static const bool env_on = []() {
+        const char* e = std::getenv("BASALT_MXFP8_CUBLAS");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (!env_on || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cc_cache[64];
+    int cc = cc_cache[dev].load(std::memory_order_acquire);
+    if (cc == 0) {
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) cc = maj;
+        else cc = 10;
+        cc_cache[dev].store(cc, std::memory_order_release);
+    }
+    return cc < 10;
+}
+
+bool try_run_sm86_cublas(const Product& p, int dev, cudaStream_t s) {
+    if (!sm86_mxfp8_cublas_enabled(dev)) return false;
+    if (p.w_mxfp4 || p.swiglu || p.relu2_act || p.dst_weights || p.dst_f16 || !p.dst || p.n > 32) return false;
+    if ((p.w_rows & 3) != 0) return false;
+
+    auto& ctx = g_sm86_blas[dev];
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    if (!ctx.init()) return false;
+
+    int32_t h_bounds[33];
+    unsigned long long h_blobs[32];
+    if (cudaMemcpyAsync(h_bounds, p.bounds, (size_t) (p.n + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, s) !=
+        cudaSuccess) return false;
+    if (p.blobs) {
+        if (cudaMemcpyAsync(h_blobs, p.blobs, (size_t) p.n * sizeof(unsigned long long), cudaMemcpyDeviceToHost, s) !=
+            cudaSuccess) return false;
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+
+    const int64_t K = p.w_cols;
+    const int64_t N_all = p.w_rows;
+    const uint8_t* a_codes = static_cast<const uint8_t*>(p.act);
+    const uint8_t* a_scales = a_codes + scale_off(p.act_rows, K);
+    const int64_t gpr = K >> 7;
+    const int deq_threads = gpr <= 32 ? (int) (gpr * 32) : 256;
+    const unsigned deq_bx = (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8);
+
+    const int64_t max_N_w = std::max<int64_t>(4, ((int64_t) (ctx.w_cap_elems / (size_t) K)) & ~3ll);
+    const int64_t max_M_a = std::max<int64_t>(1, (int64_t) (ctx.a_cap_elems / (size_t) K));
+    if (max_N_w < 4 || max_M_a < 1) return false;
+
+    cublasSetStream(ctx.h, s);
+    const float one = 1.0f, zero = 0.0f;
+
+    for (int e = 0; e < p.n; ++e) {
+        const int64_t b0 = h_bounds[e];
+        const int64_t cnt = h_bounds[e + 1] - b0;
+        if (cnt <= 0) continue;
+        const uint8_t* w_src = (p.blobs ? reinterpret_cast<const uint8_t*>((uintptr_t) h_blobs[e])
+                                        : (p.base + (size_t) e * p.stride)) + p.w_off;
+
+        const int64_t M_step = std::min(cnt, max_M_a);
+        for (int64_t m0 = 0; m0 < cnt; m0 += M_step) {
+            const int64_t M_cur = std::min(M_step, cnt - m0);
+            const dim3 grid_a(deq_bx, (unsigned) M_cur);
+            dequant_mxfp8_a_bf16_kernel<<<grid_a, deq_threads, 0, s>>>(
+                a_codes, a_scales, p.ids, b0 + m0, M_cur, K, ctx.a_buf);
+
+            int64_t N_step = std::min(N_all, max_N_w);
+            if (p.dst_ids) {
+                const int64_t max_N_c = ((int64_t) (ctx.c_cap_elems / (size_t) M_cur)) & ~3ll;
+                if (max_N_c < 4) return false;
+                N_step = std::min(N_step, max_N_c);
+            }
+            for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+                const int64_t N_cur = std::min(N_step, N_all - n0);
+                const dim3 grid_w(deq_bx, (unsigned) N_cur);
+                dequant_mxfp8_w_bf16_kernel<<<grid_w, deq_threads, 0, s>>>(
+                    w_src, n0, N_cur, K, ctx.w_buf);
+
+                float* y_ptr = p.dst_ids ? ctx.c_buf : (p.dst + (b0 + m0) * p.ld_dst + n0);
+                const int ldy = p.dst_ids ? (int) N_cur : (int) p.ld_dst;
+                const cublasStatus_t st = cublasGemmEx(
+                    ctx.h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int) N_cur, (int) M_cur, (int) K,
+                    &one,
+                    ctx.w_buf, CUDA_R_16BF, (int) K,
+                    ctx.a_buf, CUDA_R_16BF, (int) K,
+                    &zero,
+                    y_ptr, CUDA_R_32F, ldy,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    basalt::log::error("basalt", "prefill mxfp8: sm86 cublasGemmEx failed (%d)", (int) st);
+                    std::exit(1);
+                }
+                if (p.dst_ids) {
+                    const int64_t n4 = N_cur >> 2;
+                    const dim3 grid_s((unsigned) ((n4 + 255) / 256), (unsigned) M_cur);
+                    scatter_f32_rows_kernel<<<grid_s, 256, 0, s>>>(
+                        ctx.c_buf, p.dst_ids, b0 + m0, M_cur, N_cur, n0, p.dst, p.ld_dst);
+                }
+            }
+        }
+    }
+    ck("sm86_cublas");
+    return true;
+}
+
+}  // namespace
+
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act ||
@@ -950,9 +1190,10 @@ void run(const Product& p, void* stream) {
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
         std::exit(1);
     }
-    static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
+    if (try_run_sm86_cublas(p, dev, (cudaStream_t) stream)) return;
+    static std::atomic<bool> raised[64];
     if (!raised[dev].load(std::memory_order_acquire)) {
         auto opt = [](auto fn) {
             if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
