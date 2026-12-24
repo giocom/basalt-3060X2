@@ -13,7 +13,7 @@
 | **RAM** | 182 GiB (기존 125 GiB에서 증설) |
 | **CUDA / Driver** | CUDA 13.0.88 / Driver 615.71.09 |
 | **OS / Container** | Ubuntu + Docker (`nvidia-container-toolkit`, `CUDA 13.0.3` 베이스 이미지) |
-| **업스트림 베이스 버전** | [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.8.0`** (`bb70ebecd`) |
+| **업스트림 베이스 버전** | [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.11.0`** (`14a54d723`, `basalt-3060X2` `1883424c6`) |
 
 ---
 
@@ -243,8 +243,9 @@ sudo python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen3.8-FN-NVFP4-
 | :--- | :--- | :---: | :---: |
 | **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next-experimental-speed-projection.gguf` (473 KB) | `[4, 44]` | `1.0` |
 | **Qwen4-35B-A3B** | `Qwen4-35B-A3B-refusal-projection.unit.gguf` (145 KB) | `[12, 29]` | `1.0` |
+| **Muse-Glimmer-1.5-30B-NVFP4** | `Muse-Glimmer-1.5-30B-refusal-direction.gguf` (`per-layer`, CUDA 그래프 안전 토글) | `[1, 51]` | `1.0` |
 
-- `.env`에 `REFUSAL=ON`만 추가하면 자동 적용되며, 기동 로그에 `refusal=ON(project,scale=1.0,4..44)` 또는 `refusal=ON(project,scale=1.0,12..29)` / `refusal=OFF`로 표시됩니다.
+- `.env`에 `REFUSAL=ON`만 추가하면 자동 적용되며, 기동 로그에 `refusal=ON(project,scale=1.0,4..44)` / `12..29` / `1..51` 또는 `refusal=OFF`로 표시됩니다.
 
 ### 7.5 `Qwen4-35B-A3B` (DFlash2) 한국어 `draft_vocab` 패치
 - `v0.7.0+`부터 DFlash2도 `mtp/draft_vocab`의 `n_base`를 기본 후보군으로 스코어링(`ef1803b2c`)하므로, `Qwen4-35B-A3B-NVFP4.basalt`에도 동일한 한글 승격 패치를 적용하면 한국어 속도가 크게 개선됩니다:
@@ -604,3 +605,109 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
   - **Greedy (`temperature=0`)**: Verify **`168.52 → 137.79 ms/window` (-18.2%, 1.22×)**, 전체 **`21.70 → 29.52 t/s` (+36.0%)**, VRAM 적중률 `55.4/45.1% → 60.1/48.6%`, PCIe 버스 복사 `14.0/20.9% → 10.0/15.1%`.
   - **Sampled (`seed=42`, `temp=1.0`)**: Verify **`168.16 → 147.27 ms/window` (-12.4%, 1.14×)**, 전체 **`26.22 → 28.28 t/s`** (동일 수락률 기준 ~29.7 t/s).
   - **런타임 설정 검증**: `--draft-experts 32` + GPU 0 기본 배치 + `kAdmitMargin=2`가 `--draft-experts 64`(`157~160 ms`), `--diag-drafter-gpu 1`(`145.7 ms`), `kAdmitMargin=4`(`144.1 ms`) 대비 가장 낮은 verify 지연과 최고 VRAM 적중률을 기록해 기본값 유지 확정.
+
+---
+
+## `v0.9.0` ~ `v0.10.0+` 업그레이드 및 모델별 `sm_86` 최적화 (2026-12-18 ~ 2026-12-23)
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B`) `sm_86` 포팅 및 Ampere V3 가속 (`54d88b257`, `c8c86da61`, `027c7aa08`)
+상세 가이드 및 단계별 벤치마크: [`NemoChonk-Nano-95B-A7B.md`](NemoChonk-Nano-95B-A7B.md)
+
+- **Ampere `sm_86` 프리필/어텐션 가속**:
+  - `src/models/mistral5/kernels/w4bf16.cu`: `fused relu2 → BF16` `w4bf16` Tensor Core 프리필 GEMM(18.6 TOP/s) 및 `cuBLAS BF16` MXFP8 경로 추가.
+  - Direct 1-pass `sdsa_attend`, 40× 고속 `sm_86` 128K 디코드 `idx_scores`, 캘리브레이션 핫 익스퍼트 프로파일(`data/profiles/mistral5-29x512.prof`), `--kv nvfp4` Hadamard KV 캐시 지원.
+- **프롬프트 캐시 체크포인트 & RAM/디스크 대화 KV 캐시 (`027c7aa08`)**: 멀티턴 대화 시 KV 파킹·복원 및 프리필 체크포인트 재사용 구현.
+
+### Muse-Glimmer-1.5-30B-NVFP4 `sm_86` TP=2 · FlashAttention · Control Vector · Last-Layer KV-Only (`2f4686156`, PR #4 `2d76599a4`, PR #5 `d77b99b97`, PR #6 `000aba2d8`)
+상세 아키텍처 및 전 구간 벤치마크: [`Muse-Glimmer-1.5-30B-NVFP4.md`](Muse-Glimmer-1.5-30B-NVFP4.md)
+
+- **TP=2 텐서 병렬 (`src/models/museglimmer/tp/*`) & 256K 100% VRAM 상주**:
+  - 2× RTX 3060 12GB P2P(`12.3 GB/s`) 기반 전용 TP=2 경로 구현.
+  - `token_embd.weight`를 Mapped Pinned Host RAM으로 오프로드하고 ViT-G/14 비전 인코더를 `CUDA1`에 분리 배치해 **262,144 컨텍스트(`kv=int8`) + 비전(이미지 7장 4,688토큰 무OOM)** 동시 운용 달성.
+- **`sm_86` FlashAttention & W4A8 INT8 IMMA (`PR #5` `d77b99b97`)**:
+  - `src/models/museglimmer/kernels/attn_prompt.cu`: `sm_86`의 48 KiB 초과 시 2× 성능 절벽을 회피하도록 **SMEM `<= 48 KiB`** 설계 + `QK^T` FP32 / `PV` 2배율 `mma.f16.f16` 적용.
+  - `src/prefill/fp4_dense.cu`: W4A8 INT8 IMMA 및 디퀀트 캐시 적용으로 프리필 속도 대폭 향상.
+- **마지막 층(Layer 51) KV-Only 프리필 (`PR #6` `000aba2d8`, `8e2b65aed`)**:
+  - 프리필에서 로짓이 필요한 마지막 토큰 1행만 51층 전체 연산(Q/gate/attn/O/FFN)을 수행하고, 나머지 prefix 토큰은 51층 K/V 캐시 기록만 수행(`--no-prompt-skip` 비활성화 옵션 제공, 최대 오차 `0.000e+00` 비트 완전 일치).
+- **거부 방향 투영 Control Vector (`daabe8221`)**:
+  - `Muse-Glimmer-1.5-30B-refusal-direction.gguf` (`project`, `per-layer`, `1..51`) 연동, CUDA 그래프 재캡처 없이 안전 토글, 디코드 오버헤드 ~0.1%.
+- **최종 실측 성능 (`2× RTX 3060`, `GPU_MODE=tensor`, `MAX_LEN=262144`, `KV_CACHE=int8`, `VISION=ON`)**:
+
+| 항목 | 실측치 | 비고 |
+| :--- | :---: | :--- |
+| **프리필 16K (`pp16384`)** | **`1,877.8 t/s`** (`8.73s`) | 초기 `287 t/s` 대비 **6.54×**, Layer 51 KV-only 적용(+5.8%) |
+| **프리필 32K (`pp32768`)** | **`1,775.5 t/s`** (`18.46s`) | 16K 대비 94.6% 유지 |
+| **프리필 64K (`pp65536`)** | **`1,591.3 t/s`** (`41.18s`) | 16K 대비 84.7% 유지 |
+| **디코드 (`--spec 0` / `conv` / `prose` / `struct`)** | `35.0` / `~68` / `~53` / **`266 t/s`** | DFlash-2 (`struct acc 97.4%`, `draft 11.0 / verify 48.3 ms`) |
+
+---
+
+## `jesdga95/basalt v0.11.0` 업스트림 업그레이드 및 `sm_86` TP=2 확장 (`PR #7` `52cbbc021`, `PR #8` `1883424c6`, 2026-12-23)
+
+### 업스트림 `jesdga95/basalt v0.11.0` 병합 (`PR #7` `52cbbc021`, `d44e1c577`)
+- **422 커밋 업스트림 병합 (`208b5b203` → `14a54d723`)**: 기존 모든 `sm_86` 오버레이(Muse TP=2/FlashAttention/Control Vector, Mistral 5 `w4bf16`/Direct SDSA, Qwen4/DeepSeek4.1/GLM5Next 커널, `hanja-filter`)를 유지한 채 업스트림 `v0.11.0` 반영.
+- **업스트림 주요 개선 흡수**:
+  - `#4000` Cascade Lake 비-VBMI AVX-512 VNNI CPU 익스퍼트 디코드(STQ/EXL3/MXFP4) 공식 편입.
+  - `#4024` 기동 시 CUDA P2P 무결성 프로브 및 `--no-p2p` 옵션, `#4017` Mistral 5 MTP step-0 RAM 익스퍼트 폴백, `#4146`/`#4149` 웹 콘솔 설정 편집기.
+- **`v0.11.0` 신규 커널 `sm_86` PTX 폴백·가드**:
+  - `kv_fp4.cuh`의 `sm_100+` `cvt.rn.f16x2.e2m1x2`를 `__byte_perm` PRMT LUT 폴백으로 구현.
+  - `native_bf16.cu` `cp.async.bulk.prefetch` 가드 및 `mx8_dense.cu` / `gdp_scan_tc.cu` / `prefill_tp2_ops.cu`의 `sm_90+`/`sm_100+` 아키텍처 가드 추가.
+  - Muse-Glimmer TP=2의 `kv_floor_shape` 및 `tp_card_scratch_bytes`가 `verify_rows=64`와 정합되도록 수정(`v0.11.0` 기준 16K 프리필 `1,876.3 t/s`, DFlash-2 패리티 완전 일치).
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B`) `sm_86` TP=2 프리필 · `--vision` · 28-SM 데드락 수정 (`PR #8` `9006b7695`)
+업스트림 `v0.11.0`에 도입된 Mistral 5 TP=2는 `sm_100+` 전용 프리필·`--vision` 미지원 및 32-블록 grid barrier 전제로 인해 RTX 3060(28 SM)에서 기동/실행이 불가했습니다. 이를 `sm_86`에 맞춰 전면 보완했습니다.
+
+- **핵심 변경 사항**:
+  1. **`sm_86` TP=2 프리필 경로 (`prompt_tp2.cpp`, `prompt_tp2_helpers.hpp`)**: `gdp_scan_prompt_tp2`/`gdp_scan_tc_tp2`를 `sm_86` `gdp_scan_prompt`에 연결하고, 비앨리어싱 `sm_86` cuBLAS BF16 MXFP8/MLP 및 `w4bf16_gemm`으로 라우팅.
+  2. **`v0.11.0` `sparse_down` 32열 `colmajor_w` 지원 & `peer` 앨리어싱 버그 수정 (`w4bf16.cu`, `prompt.cpp`)**: `w4bf16_gemm`에 `colmajor_w` 파라미터를 추가해 `v0.11.0` `sparse_down` 레이아웃과 정합성을 맞추고, `peer` 모드의 `eb_.xq_h == w_->proj` 앨리어싱 버그 및 `mxfp4_sector_layers` `sm_100+` 가드 수정.
+  3. **RTX 3060(28 SM) 32행 데드락 수정 (`tp_ops.cu`)**: 멀티블록 TP 동기화 커널 4종이 28 SM GPU에서 32블록 동시 점유를 기다리며 행걸리던 문제를 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 기반 스트립 분할로 해소 (`mistral5_tp_ops_test` 2-GPU 전 항목 PASS, `mistral5_prefill_tp2_ops_test` 261/261 PASS).
+  4. **TP=2 `--vision` 지원 추가 (`model.cpp`, `prompt_tp2.cpp`, `session_tp2.cpp`)**: `ImageEncoder` 스테이징 + GPU0 스크래치 예약 + `forward_tp2`/`TpPromptPath::run_pass` 이미지 임베딩 윈도우·청크 전달 경로 구현.
+
+- **실측 벤치마크 (`NemoChonk-Nano-95B-A7B-Preview`, `2× RTX 3060`, `kv=int8`, `ctx=65536`)**:
+
+| 항목 | `GPU_MODE=peer` | **`GPU_MODE=tensor` (TP=2)** | 가속 배수 |
+| :--- | :---: | :---: | :---: |
+| **`pp4096`** | `656 t/s` | **`1,765 t/s`** | **2.69×** |
+| **`pp16384`** | `1,367 t/s` | **`2,256 t/s`** | **1.65×** |
+| **`tg conv`** | `59.5 t/s` | **`93.8 t/s`** | **1.58×** |
+| **`tg struct`** | `221.0 t/s` | **`348.9 t/s`** (`acc 98.2%`, `dl 16.8`) | **1.58×** |
+| **`tg prose`** | `52.8 t/s` | **`94.1 t/s`** | **1.78×** |
+
+- **`262K` + `--vision` 실기동 검증 (`MAX_LEN=262144`, `KV_CACHE=int8`, `VISION=ON`)**:
+  - VRAM `10.6 / 11.5 GiB` (`47.7 GiB` RAM 익스퍼트 오프로드), `4.2K` 텍스트 `pp 1,697 t/s` / `tg 79.9 t/s`, `512×512` 이미지 비전 `tg 117.7 t/s` 정상 응답.
+
+### `Qwen4-35B-A3B-NVFP4` `sm_86` TP=2 (`100%` VRAM 상주) & `262K` KV 스트리밍 (`PR #8` `6f03fccfa`)
+상세 모델 가이드: [`QWEN4-35B-A3B.md`](QWEN4-35B-A3B.md)
+
+- **`262K` 타이트 VRAM OOM 수정 (`src/models/qwen4exp/serve/prompt.cpp`)**:
+  - `MAX_LEN=262144` TP=2 구성에서 `tp_sync_alloc` 이전 8K `pf_sync` 메일박스가 `verify` 아레나 여유를 고갈시키던 문제를 `tight_hr` 캐스케이드(`256 / 192 / 128 MiB`) 기반 사전 청크 step-down으로 해결.
+- **실측 벤치마크 (`Qwen4-35B-A3B-NVFP4-V2`, `2× RTX 3060`, `kv=int8`, `ctx=32768`, 100% VRAM 상주)**:
+
+| 항목 | `GPU_MODE=peer` | **`GPU_MODE=tensor` (TP=2)** | 가속 배수 |
+| :--- | :---: | :---: | :---: |
+| **`pp4096` / `pp16384`** | `2,688` / `3,481 t/s` | `2,624` / `2,865 t/s` | — (프리필 동급) |
+| **`tg conv`** | `110 t/s` | **`161 t/s`** | **1.46×** |
+| **`tg struct`** | `225 t/s` | **`353 t/s`** | **1.57×** |
+| **`tg prose`** | `97 t/s` | **`132 t/s`** | **1.36×** |
+
+- **`262K` + `--kv-resident` (KV RAM 스트리밍) + `VISION=CPU` 실측 검증**:
+  - **권장 (`KV_CACHE=nvfp4`, `KV_RESIDENT=24576`, `VRAM_RESERVE_MIB=250`)**: VRAM `11.96 / 11.32 GiB`, `4.9K` `pp 2,378 t/s`, `tg 113.2 t/s`, `512×512` 비전 정상.
+  - **대안 (`KV_CACHE=int8`, `KV_RESIDENT=16384`, `VRAM_RESERVE_MIB=200`)**: VRAM `11.96 / 11.40 GiB`, `pp 1,898 t/s`, `tg 111.4 t/s`.
+  - *(참고: `Qwen4-35B-A3B-UD-Q8_K_XL` 등 GGUF/IQ 양자화 모델은 업스트림 TP=2가 NVFP4/EXL3 등 전용 포맷만 지원하므로 기존 `peer`/단일 GPU 모드로 구동합니다.)*
+
+### `v0.11.0` 통합 도커 이미지 (`basalt:sm86`) 및 TP=2 `262K` 실행 프로파일 요약
+모든 모델(`Muse-Glimmer`, `Mistral 5 Nano`, `Qwen4`, `DeepSeek 4.1`, `GLM-5`)의 `sm_86` 커널·TP=2·비전·Control Vector가 단일 이미지 `basalt:sm86`에 통합되어 `.env` 교체만으로 즉시 전환됩니다.
+
+| `.env` 프로파일 | 모델 | 주요 설정 (`2× RTX 3060 12GB`, `262K`) | 비고 |
+| :--- | :--- | :--- | :--- |
+| `.env-museglimmer30b` | `Muse-Glimmer-1.5-30B-NVFP4` | `GPU_MODE=tensor`, `MAX_LEN=262144`, `KV_CACHE=int8`, `VRAM_RESERVE_MIB=300`, `VISION=ON`, `REFUSAL=ON\|OFF` | 256K KV 100% VRAM, ViT-G/14 `CUDA1` 오프로드 |
+| `.env-nemochonk95b-tp2` | `NemoChonk-Nano-95B-A7B-Preview` | `GPU_MODE=tensor`, `MAX_LEN=262144`, `KV_CACHE=int8`, `VISION=ON`, `HANJA_FILTER=OFF` | `v0.11.0` 엄격 플래그 검증으로 `mistral5`에서는 `HANJA_FILTER=OFF` 필수 (`--hanja-mask`는 `qwen4exp` 전용) |
+| `.env.qwen4-35b-a3b-nvfp4-tp2` | `Qwen4-35B-A3B-NVFP4-V2` | `GPU_MODE=tensor`, `MAX_LEN=262144`, `KV_CACHE=nvfp4`, `KV_RESIDENT=24576`, `VRAM_RESERVE_MIB=250`, `VISION=CPU` | 익스퍼트 100% VRAM + KV RAM 스트리밍 (`int8`/`16384`/`200` 대안 지원) |
+
+```bash
+# 예시: NemoChonk-Nano-95B TP=2 + 262K + Vision 기동
+docker compose --env-file .env-nemochonk95b-tp2 up -d
+
+# 예시: Qwen4-35B-A3B-NVFP4 TP=2 + 262K + Vision(CPU) 기동
+docker compose --env-file .env.qwen4-35b-a3b-nvfp4-tp2 up -d
+```
