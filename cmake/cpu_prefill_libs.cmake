@@ -249,7 +249,7 @@ target_link_libraries(prefill_fp4 PUBLIC mmq cublas_library ${_gpu_runtime_targe
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.cu)
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
+target_link_libraries(prefill_mxfp8 PUBLIC core cublas_library ${_gpu_runtime_target})
 # MMQ's MXFP8 products run on this GEMM
 target_link_libraries(mmq PUBLIC prefill_mxfp8)
 if(BUILD_TESTING)
