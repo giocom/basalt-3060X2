@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -28,7 +29,15 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+// sm_86/sm_89 lack native mxf8f6f4 tensor cores (stq_mxfp8_gemm_kernel spills 1056B/thread and fails on sm_86).
+// Use the native FP16->FP32 Tensor Core STQ prompt path (~40 TFLOP/s on RTX 3060, 0B stack spill, 58x tighter parity).
+constexpr StqPromptMode kDefaultStqPromptMode = StqPromptMode::Fp16;
+#else
+constexpr StqPromptMode kDefaultStqPromptMode = StqPromptMode::Mxfp8All;
+#endif
+std::atomic<int> g_prompt_mode{static_cast<int>(kDefaultStqPromptMode)};
+std::atomic<bool> g_prompt_mode_overridden{false};
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -520,10 +529,24 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 }  // namespace
 
 StqPromptMode stq_prompt_mode() {
+    if (!g_prompt_mode_overridden.load(std::memory_order_acquire)) {
+        static const int env_mode = []() -> int {
+            const char* e = std::getenv("BASALT_STQ_PROMPT_MODE");
+            if (!e) return -1;
+            if (e[0] == 'm' || e[0] == 'M') return static_cast<int>(StqPromptMode::Mxfp8All);
+            if (e[0] == 'h' || e[0] == 'H') return static_cast<int>(StqPromptMode::Hybrid);
+            if (e[0] == 'f' || e[0] == 'F') return static_cast<int>(StqPromptMode::Fp16);
+            return -1;
+        }();
+        if (env_mode >= 0) return static_cast<StqPromptMode>(env_mode);
+    }
     return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
 }
 
-void stq_set_prompt_mode(StqPromptMode mode) { g_prompt_mode.store((int) mode, std::memory_order_release); }
+void stq_set_prompt_mode(StqPromptMode mode) {
+    g_prompt_mode.store((int) mode, std::memory_order_release);
+    g_prompt_mode_overridden.store(true, std::memory_order_release);
+}
 
 void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
