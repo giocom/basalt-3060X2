@@ -42,8 +42,8 @@ uint64_t tp_main_reserve(const model::LoadRequest& req) {
 
 bool tp_geometry_ok(const Pack& pack, bool vision, int64_t& vr0, int64_t& vr1, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
-    if (pack.has_stq) {
-        err = "museglimmer: gpu-mode tensor currently supports NVFP4 packs only (STQ_PAIR1 pack requires --gpu-mode split)";
+    if (pack.mx8) {
+        err = "museglimmer: gpu-mode tensor does not support MXFP8 packs";
         return false;
     }
     const Geometry& g = pack.geo;
@@ -66,6 +66,10 @@ bool tp_geometry_ok(const Pack& pack, bool vision, int64_t& vr0, int64_t& vr1, s
         !nvfp4p::fits(ff_h, E) || !nvfp4p::fits(E, ff_h) ||
         !nvfp4p::fits(vr0, E) || !nvfp4p::fits(vr1, E)) {
         err = "museglimmer: model dimensions do not divide cleanly on 128x64 NVFP4 boundaries for TP=2";
+        return false;
+    }
+    if (pack.has_stq && ((E % 128) != 0 || (qd_h % 128) != 0 || (kd_h % 128) != 0 || (ff_h % 128) != 0)) {
+        err = "museglimmer: STQ_PAIR1 TP=2 requires E, qd/2, kd/2, and n_ff/2 to be multiples of 128";
         return false;
     }
     return true;
@@ -296,6 +300,193 @@ bool MuseGlimmerModel::tp_load_col_shard(const std::string& name, int64_t rows, 
     return true;
 }
 
+bool MuseGlimmerModel::tp_load_stq_row_shard(const std::string& name, int64_t full_rows, int64_t K, int64_t r0,
+                                             int64_t nr, int rank, core::LoadPlan& reads, int file, StqMat& out,
+                                             std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != full_rows ||
+        t->bytes != stq_pair_blob_bytes(full_rows, K, rate_n) ||
+        (r0 % 128) != 0 || (nr % 128) != 0 || (K % 128) != 0) {
+        err = name + ".weight: invalid STQ_PAIR1 for TP row shard";
+        return false;
+    }
+    load_dev_ = tp_devs_[rank];
+    const uint64_t shard_bytes = stq_pair_blob_bytes(nr, K, rate_n);
+    uint8_t* p = static_cast<uint8_t*>(device_buf(shard_bytes));
+    if (!p) {
+        err = "out of device memory loading " + name + " (TP rank " + std::to_string(rank) + ")";
+        return false;
+    }
+    const uint64_t bp_bytes = (uint64_t) (K / 16) * 4u * (uint64_t) rate_n;
+    const uint64_t full_tr = (uint64_t) (full_rows / 32) * bp_bytes;
+    const uint64_t shard_tr = (uint64_t) (nr / 32) * bp_bytes;
+
+    core::LoadItem itr;
+    itr.file = file, itr.off = t->offset + (uint64_t) (r0 / 32) * bp_bytes, itr.bytes = shard_tr;
+    itr.dev = p, itr.device = load_dev_;
+    reads.add(itr);
+
+    core::LoadItem isu;
+    isu.file = file, isu.off = t->offset + full_tr, isu.bytes = 2u * (uint64_t) K;
+    isu.dev = p + shard_tr, isu.device = load_dev_;
+    reads.add(isu);
+
+    core::LoadItem isv;
+    isv.file = file, isv.off = t->offset + full_tr + 2u * (uint64_t) K + 2u * (uint64_t) r0;
+    isv.bytes = 2u * (uint64_t) nr;
+    isv.dev = p + shard_tr + 2u * (uint64_t) K, isv.device = load_dev_;
+    reads.add(isv);
+
+    out.blob = p;
+    out.rows = nr;
+    out.K = K;
+    out.rate_n = rate_n;
+    out.bytes = shard_bytes;
+    weight_bytes_ += shard_bytes;
+    tp_weight_bytes_[rank] += shard_bytes;
+    return true;
+}
+
+bool MuseGlimmerModel::tp_load_stq_qgkv_shard(const std::string& name, int64_t qd, int64_t kd, int64_t E, int rank,
+                                              core::LoadPlan& reads, int file, StqMat& out, std::string& err) {
+    const int64_t full_rows = 2 * qd + 2 * kd;
+    const int64_t qd_h = qd / 2, kd_h = kd / 2;
+    const int64_t nr = 2 * qd_h + 2 * kd_h;
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != E || (int64_t) t->shape[1] != full_rows ||
+        t->bytes != stq_pair_blob_bytes(full_rows, E, rate_n) ||
+        (qd_h % 128) != 0 || (kd_h % 128) != 0 || (E % 128) != 0) {
+        err = name + ".weight: invalid STQ_PAIR1 for TP qgkv shard";
+        return false;
+    }
+    load_dev_ = tp_devs_[rank];
+    const uint64_t shard_bytes = stq_pair_blob_bytes(nr, E, rate_n);
+    uint8_t* p = static_cast<uint8_t*>(device_buf(shard_bytes));
+    if (!p) {
+        err = "out of device memory loading " + name + " (TP rank " + std::to_string(rank) + ")";
+        return false;
+    }
+    const int64_t src_r0[4] = {
+        rank * qd_h,
+        qd + rank * qd_h,
+        2 * qd + rank * kd_h,
+        2 * qd + kd + rank * kd_h,
+    };
+    const int64_t seg_nr[4] = {qd_h, qd_h, kd_h, kd_h};
+
+    const uint64_t bp_bytes = (uint64_t) (E / 16) * 4u * (uint64_t) rate_n;
+    const uint64_t full_tr = (uint64_t) (full_rows / 32) * bp_bytes;
+    const uint64_t shard_tr = (uint64_t) (nr / 32) * bp_bytes;
+
+    uint64_t dst_tr = 0;
+    uint64_t dst_sv = shard_tr + 2u * (uint64_t) E;
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t tr_len = (uint64_t) (seg_nr[i] / 32) * bp_bytes;
+        core::LoadItem itr;
+        itr.file = file, itr.off = t->offset + (uint64_t) (src_r0[i] / 32) * bp_bytes, itr.bytes = tr_len;
+        itr.dev = p + dst_tr, itr.device = load_dev_;
+        reads.add(itr);
+        dst_tr += tr_len;
+
+        const uint64_t sv_len = 2u * (uint64_t) seg_nr[i];
+        core::LoadItem isv;
+        isv.file = file, isv.off = t->offset + full_tr + 2u * (uint64_t) E + 2u * (uint64_t) src_r0[i], isv.bytes = sv_len;
+        isv.dev = p + dst_sv, isv.device = load_dev_;
+        reads.add(isv);
+        dst_sv += sv_len;
+    }
+    core::LoadItem isu;
+    isu.file = file, isu.off = t->offset + full_tr, isu.bytes = 2u * (uint64_t) E;
+    isu.dev = p + shard_tr, isu.device = load_dev_;
+    reads.add(isu);
+
+    out.blob = p;
+    out.rows = nr;
+    out.K = E;
+    out.rate_n = rate_n;
+    out.bytes = shard_bytes;
+    weight_bytes_ += shard_bytes;
+    tp_weight_bytes_[rank] += shard_bytes;
+    return true;
+}
+
+bool MuseGlimmerModel::tp_load_stq_col_shard(const std::string& name, int64_t rows, int64_t K,
+                                             StqMat& out0, StqMat& out1,
+                                             std::vector<uint8_t>& scratch_src, std::vector<uint8_t>& scratch_r0,
+                                             std::vector<uint8_t>& scratch_r1, std::string& err) {
+    const int64_t K_h = K / 2;
+    const TensorRef* t = pack_.find(name + ".weight");
+    int rate_n = 0;
+    if (!t || !stq_pair_type(t->type, rate_n) || t->section != "stq" || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != stq_pair_blob_bytes(rows, K, rate_n) ||
+        (rows % 128) != 0 || (K_h % 128) != 0) {
+        err = name + ".weight: invalid STQ_PAIR1 for TP col shard";
+        return false;
+    }
+    const size_t full_b = (size_t) t->bytes;
+    const size_t shard_b = (size_t) stq_pair_blob_bytes(rows, K_h, rate_n);
+    scratch_src.resize(full_b);
+    scratch_r0.resize(shard_b);
+    scratch_r1.resize(shard_b);
+    if (!platform::pread_all(fd_, scratch_src.data(), full_b, t->offset)) {
+        err = "cannot read " + name + ".weight";
+        return false;
+    }
+
+    const int64_t n_bp = rows / 32;
+    const size_t bp_full = (size_t) (K / 16) * 4u * (size_t) rate_n;
+    const size_t bp_half = (size_t) (K_h / 16) * 4u * (size_t) rate_n;
+    const uint8_t* src = scratch_src.data();
+    uint8_t* d0 = scratch_r0.data();
+    uint8_t* d1 = scratch_r1.data();
+    for (int64_t bp = 0; bp < n_bp; ++bp) {
+        const uint8_t* sp = src + (size_t) bp * bp_full;
+        std::memcpy(d0 + (size_t) bp * bp_half, sp, bp_half);
+        std::memcpy(d1 + (size_t) bp * bp_half, sp + bp_half, bp_half);
+    }
+
+    const size_t full_tr = (size_t) n_bp * bp_full;
+    const size_t shard_tr = (size_t) n_bp * bp_half;
+    const size_t suh_h = 2u * (size_t) K_h;
+    const size_t svh_b = 2u * (size_t) rows;
+    // Split suh[K] -> suh0[K/2], suh1[K/2]; replicate svh[rows]
+    std::memcpy(d0 + shard_tr, src + full_tr, suh_h);
+    std::memcpy(d1 + shard_tr, src + full_tr + suh_h, suh_h);
+    std::memcpy(d0 + shard_tr + suh_h, src + full_tr + 2u * suh_h, svh_b);
+    std::memcpy(d1 + shard_tr + suh_h, src + full_tr + 2u * suh_h, svh_b);
+
+    StqMat* outs[2] = {&out0, &out1};
+    const uint8_t* hbufs[2] = {d0, d1};
+    for (int r = 0; r < 2; ++r) {
+        load_dev_ = tp_devs_[r];
+        void* dp = device_buf(shard_b);
+        if (!dp) {
+            err = "out of device memory loading " + name + " (TP rank " + std::to_string(r) + ")";
+            return false;
+        }
+        {
+            const core::OnDevice on(load_dev_);
+            if (core::device_copy(dp, hbufs[r], shard_b, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "failed copying " + name + " to CUDA" + std::to_string(load_dev_);
+                return false;
+            }
+        }
+        outs[r]->blob = static_cast<const uint8_t*>(dp);
+        outs[r]->rows = rows;
+        outs[r]->K = K_h;
+        outs[r]->rate_n = rate_n;
+        outs[r]->bytes = shard_b;
+        weight_bytes_ += shard_b;
+        tp_weight_bytes_[r] += shard_b;
+    }
+    return true;
+}
+
 std::string MuseGlimmerModel::tp_report(size_t card) const {
     if (!tp_ || card >= 2) return {};
     char buf[192];
@@ -404,6 +595,10 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
             const uint64_t sb = core::cuda_malloc_bytes(t.bytes);
             w_card[0] += sb;
             w_card[1] += sb;
+        } else if (t.section == "stq") {   // STQ_PAIR1 layer projections -> split 50/50 + replicated suh/svh (~40 KiB)
+            const uint64_t hb = core::cuda_malloc_bytes(t.bytes / 2 + 65536u);
+            w_card[0] += hb;
+            w_card[1] += hb;
         } else {   // layer projections -> split 50/50
             const uint64_t hb = core::cuda_malloc_bytes(t.bytes / 2);
             w_card[0] += hb;

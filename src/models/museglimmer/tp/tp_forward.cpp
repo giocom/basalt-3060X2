@@ -165,18 +165,24 @@ void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStr
     const int peer = rank ^ 1;
     const int64_t n_elems = (int64_t) rows * E;
 
-    // Fast FP16 half-bandwidth P2P All-Reduce for short coding-turn deltas (rows <= kChunk/2)
-    if (link == TpLink::P2P && rows <= kChunk / 2 && (n_elems & 3) == 0 && bf16_send_o[rank] && bf16_rs_recv[peer]) {
-        tp_pack_f16(inout, bf16_send_o[rank], n_elems, st);
-        cudaEventRecord(prompt_copied[rank], st);
-        bar.arrive_and_wait(rank);
-        cudaStreamWaitEvent(st, prompt_copied[peer], 0);
-        cudaMemcpyPeerAsync(bf16_rs_recv[peer], devs[peer], bf16_send_o[rank], devs[rank],
-                            (size_t) n_elems * sizeof(uint16_t), st);
-        cudaEventRecord(prompt_ready[rank], st);
-        bar.arrive_and_wait(rank);
-        cudaStreamWaitEvent(st, prompt_ready[peer], 0);
-        tp_add_f16_to_f32(inout, bf16_rs_recv[rank], n_elems, st);
+    // Fast FP16 half-bandwidth P2P All-Reduce (slices of <= kChunk/2 rows; 2x faster than FP32 P2P with zero extra VRAM)
+    if (link == TpLink::P2P && (E & 3) == 0 && bf16_send_o[rank] && bf16_rs_recv[peer]) {
+        const int slice = kChunk / 2;
+        for (int r0 = 0; r0 < rows; r0 += slice) {
+            const int nr = std::min(slice, rows - r0);
+            const int64_t ne = (int64_t) nr * E;
+            float* ptr = inout + (size_t) r0 * E;
+            tp_pack_f16(ptr, bf16_send_o[rank], ne, st);
+            cudaEventRecord(prompt_copied[rank], st);
+            bar.arrive_and_wait(rank);
+            cudaStreamWaitEvent(st, prompt_copied[peer], 0);
+            cudaMemcpyPeerAsync(bf16_rs_recv[peer], devs[peer], bf16_send_o[rank], devs[rank],
+                                (size_t) ne * sizeof(uint16_t), st);
+            cudaEventRecord(prompt_ready[rank], st);
+            bar.arrive_and_wait(rank);
+            cudaStreamWaitEvent(st, prompt_ready[peer], 0);
+            tp_add_f16_to_f32(ptr, bf16_rs_recv[rank], ne, st);
+        }
         return;
     }
 
@@ -203,8 +209,8 @@ void TpShared::prompt_allreduce(int rank, float* inout, int rows, int E, cudaStr
 void TpShared::prompt_pipelined_ar(int rank, float* inout, int rows, int E, cudaStream_t st, bool use_att_send,
                                    const std::function<void(int r0, int nr)>& produce,
                                    const std::function<void(int offB, int rowsB)>& overlap_ag) {
-    if (link != TpLink::P2P || rows < 512) {
-        produce(0, rows);
+    if (!produce || link != TpLink::P2P || rows < 512) {
+        if (produce) produce(0, rows);
         prompt_allreduce(rank, inout, rows, E, st);
         if (overlap_ag) overlap_ag(0, rows);
         return;
@@ -299,7 +305,8 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         const LayerShape& s = w.sh;
 
         // 1. Local QGKV projection (half heads)
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
 
         // 2. Local attention prep & decode (half Q heads, half KV heads)
         Prep p;
@@ -321,10 +328,18 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
+        if (w.stq_o.blob) {
+            a.stq_suh = w.stq_o.suh();
+            a.stq_hi = x.stq.act_hi;
+            a.stq_inv = x.stq.act_inv;
+            a.stq_r0 = 0;
+            a.stq_T = rows;
+        }
         attn_rows(a, qd, rows, st);
 
         // 3+4. Local O projection -> fused P2P All-Reduce + post_attn norm + residual + ffn_norm (1 kernel, 0 DRAM round-trip!)
-        product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else product(x, w.o, x.tmp, E, rows, x.act, st);
         const bool use_fused = (rows <= 16 && E <= 8192);
         if (use_fused) {
             tp_allreduce_norm(x.tmp, x.x, w.post_attn, rg.post_eps, w.ffn_norm, rg.rms_eps,
@@ -335,16 +350,21 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         }
 
         // 5+6. Local SwiGLU (half FFN) + local Down -> fused P2P All-Reduce + post_ffw norm + residual + next norm
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = E;
-        c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, rg.n_ff};
-        c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, rg.n_ff};
-        c.n = 2;
-        c.epi = wg::Epilogue::SwiGLU;
-        c.act_out = x.act_h;
-        wg::gemm(c, x.act, rows, x.ws, st);
-        product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
+                          x.stq, st);
+        } else {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, rg.n_ff};
+            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, rg.n_ff};
+            c.n = 2;
+            c.epi = wg::Epilogue::SwiGLU;
+            c.act_out = x.act_h;
+            wg::gemm(c, x.act, rows, x.ws, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        }
         const bool has_next = (l + 1 < rg.n_layers);
         const bool steer = m_.cvec().covers(l);
         if (steer) {

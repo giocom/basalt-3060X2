@@ -28,4 +28,22 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
+
+void stq_prompt_i8_prepare_device();
+bool stq_prompt_i8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
+                        const StqPromptScratch& sc, cudaStream_t st);
+bool stq_prompt_i8_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
+                          float* y_f32, uint16_t* act_h, int M, const StqPromptScratch& sc, cudaStream_t st);
+bool stq_prompt_i8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                       const void* x, bool x_bf16, const float* norm_w, float eps,
+                       float* y, int64_t ld_y, int M, const StqPromptScratch& sc, cudaStream_t st);
+
+bool stq_prompt_f16b_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
+                          const StqPromptScratch& sc, cudaStream_t st);
+bool stq_prompt_f16b_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
+                            float* y_f32, uint16_t* act_h, int M, const StqPromptScratch& sc, cudaStream_t st);
+bool stq_prompt_f16b_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                         const void* x, bool x_bf16, const float* norm_w, float eps,
+                         float* y, int64_t ld_y, int M, const StqPromptScratch& sc, cudaStream_t st);
+
 }  // namespace basalt::models::museglimmer::stq_detail

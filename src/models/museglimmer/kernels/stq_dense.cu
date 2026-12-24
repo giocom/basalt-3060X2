@@ -398,9 +398,10 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t 
 }
 
 void stq_dense_prepare_device() {
-    // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8 prompt SMEM before capture.
+    // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8/INT8 prompt state before capture.
     (void) current_device_sm_count();
     stq_prompt_mxfp8_prepare_device();
+    if (stq_prompt_mode() == StqPromptMode::Int8 || stq_prompt_mode() == StqPromptMode::Fp16Blas) stq_prompt_i8_prepare_device();
 }
 
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
