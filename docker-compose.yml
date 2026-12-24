@@ -54,6 +54,7 @@ services:
       - THINKING_LOOP_TOKENS=${THINKING_LOOP_TOKENS:-64}
       - FORCE_CALL_ON_REOPEN=${FORCE_CALL_ON_REOPEN:-ON}
       - CACHE_EVICTION=${CACHE_EVICTION:-value}
+      - BASALT_STQ_PROMPT_MODE=${BASALT_STQ_PROMPT_MODE:-}
     entrypoint:
       - /bin/sh
       - -c
@@ -229,11 +230,12 @@ services:
         alias_str = mdl.get("alias", "-")
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
+        stq_prompt_str = env_clean("BASALT_STQ_PROMPT_MODE", "") or "f16b(default)"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={eng.get("pool-workers", "auto")} "
             f"max-context={max_len} kv={mdl.get("kv", "default")} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
-            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",
+            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} stq-prompt={stq_prompt_str}",
             flush=True,
         )
         '
@@ -241,6 +243,8 @@ services:
         CLEAN_HF=$(printf '%s' "$$HANJA_FILTER" | sed 's/#.*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
         CLEAN_HP=$(printf '%s' "$$HANJA_PENALTY" | sed 's/#.*//' | tr -d '[:space:]')
         CLEAN_FCR=$(printf '%s' "$$FORCE_CALL_ON_REOPEN" | sed 's/#.*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+        CLEAN_STQ_MODE=$(printf '%s' "$$BASALT_STQ_PROMPT_MODE" | sed 's/#.*//' | tr -d '[:space:]')
+        if [ -n "$$CLEAN_STQ_MODE" ]; then export BASALT_STQ_PROMPT_MODE="$$CLEAN_STQ_MODE"; else unset BASALT_STQ_PROMPT_MODE; fi
         HF_ARGS=""
         if [ "$$CLEAN_FCR" = "ON" ] || [ "$$CLEAN_FCR" = "TRUE" ] || [ "$$CLEAN_FCR" = "1" ]; then
           HF_ARGS="$$HF_ARGS --force-call-on-reopen"
