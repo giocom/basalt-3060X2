@@ -1,5 +1,6 @@
 // src/models/museglimmer/tp_forward.cpp - 2-GPU Tensor-Parallel (TP=2) decode graphs and prompt execution.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/adapter/apply.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -366,7 +367,25 @@ void Session::tp_layers(int rank, Shared& x, int rows, cudaStream_t st, bool tre
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
         const bool has_next = (l + 1 < rg.n_layers);
-        if (use_fused) {
+        const bool steer = touched(l, At::Stream);
+        if (steer) {
+            if (use_fused) {
+                tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps, nullptr, 0.0f, nullptr, nullptr, rows, E, sy, st);
+            } else {
+                tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
+                FfnEnd fe;
+                fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
+                ffn_end(fe, rows, E, st);
+            }
+            const adapter::Step on{place_of(l, At::Stream), x.x, E};
+            adapter::window(*m_.adapters(), m_.device_of(rank), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32,
+                            rows, x.io + 2 * x.R, x.ad_z, st);
+            if (has_next) {
+                wg::norm_pack(x.x, m_.layer(l + 1, rank).attn_norm, rg.rms_eps, E, rows, x.act, nullptr, st);
+            } else {
+                wg::norm_pack(x.x, m_.output_norm(rank), rg.rms_eps, E, rows, x.act, x.xn, st);
+            }
+        } else if (use_fused) {
             tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps,
                               has_next ? m_.layer(l + 1, rank).attn_norm : m_.output_norm(rank), rg.rms_eps,
                               has_next ? x.act : nullptr, has_next ? nullptr : x.xn,
@@ -445,9 +464,10 @@ bool Session::tp_window(int rows, int head, float* logits, uint64_t shape, bool 
     {
         const core::OnDevice on(m_.device_of(1));
         core::window_sync::host_sync(tp_stage_ev_[slot]);
-        int32_t* dst_h = tp_io_h_ + (size_t) slot * 2 * kBatchRows;
-        std::memcpy(dst_h, staged_h_, (size_t) 2 * x_->R * 4);
-        cudaMemcpyAsync(tp.sh->io, dst_h, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, tp.stream);
+        const size_t io_n = (size_t) (g_.adapter_rank > 0 ? 3 : 2) * (size_t) x_->R;
+        int32_t* dst_h = tp_io_h_ + (size_t) slot * 3 * kBatchRows;
+        std::memcpy(dst_h, staged_h_, io_n * 4);
+        cudaMemcpyAsync(tp.sh->io, dst_h, io_n * 4, cudaMemcpyHostToDevice, tp.stream);
         if (tree) {
             int32_t* td_h = tp_tree_h_ + (size_t) slot * kRows * (kTreeSlots + 1);
             std::memcpy(td_h, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4);
@@ -459,7 +479,7 @@ bool Session::tp_window(int rows, int head, float* logits, uint64_t shape, bool 
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) m_.context(), (uint64_t) rows};
+        key = {(uint64_t) adapted_, (uint64_t) m_.context(), (uint64_t) rows};
         for (int i = 0; i < view_->n; ++i)
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
         gs = tp.batch.find(key);
@@ -528,7 +548,7 @@ void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int6
         try {
             const core::OnDevice on(tp.devs[1]);
             cudaStreamWaitEvent(tp.stream, tp.embed_done, 0);
-            p1.forward_tp(1, n, pos0, p1.pos_rows(), tp_caches_, tp.stream, ar_cb);
+            p1.forward_tp(1, n, pos0, p1.pos_rows(), tp_caches_, tp.stream, ar_cb, adapter_);
         } catch (...) {
             tp.bar.abort();
             e1 = std::current_exception();
@@ -537,7 +557,7 @@ void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int6
 
     try {
         const core::OnDevice on(tp.devs[0]);
-        p0.forward_tp(0, n, pos0, p0.pos_rows(), caches_, stream_, ar_cb);
+        p0.forward_tp(0, n, pos0, p0.pos_rows(), caches_, stream_, ar_cb, adapter_);
     } catch (...) {
         tp.bar.abort();
         e0 = std::current_exception();

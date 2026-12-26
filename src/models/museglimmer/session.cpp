@@ -375,7 +375,7 @@ bool Session::init(std::string& err) {
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (m_.tp()) {
-        if (ok && cudaMallocHost((void**) &tp_io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+        if (ok && cudaMallocHost((void**) &tp_io_h_, (size_t) kStage * 3 * kBatchRows * 4) != cudaSuccess) ok = false;
         else if (ok) pinned_.push_back(tp_io_h_);
         if (ok && ds_ && cudaMallocHost((void**) &tp_tree_h_, (size_t) kStage * kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
         else if (ok && ds_) pinned_.push_back(tp_tree_h_);

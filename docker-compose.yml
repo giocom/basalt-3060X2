@@ -50,6 +50,7 @@ services:
       - REFUSAL_SCALE=${REFUSAL_SCALE:-1.0}
       - REFUSAL_VECTOR=${REFUSAL_VECTOR:-}
       - REFUSAL_LAYER_RANGE=${REFUSAL_LAYER_RANGE:-}
+      - REFUSAL_DECODE_ONLY=${REFUSAL_DECODE_ONLY:-OFF}
       - FIT_MAX_TOKENS=${FIT_MAX_TOKENS:-ON}
       - THINKING_LOOP_TOKENS=${THINKING_LOOP_TOKENS:-64}
       - FORCE_CALL_ON_REOPEN=${FORCE_CALL_ON_REOPEN:-ON}
@@ -93,6 +94,7 @@ services:
         refusal_scale = env_clean("REFUSAL_SCALE", "1.0") or "1.0"
         refusal_vec = env_clean("REFUSAL_VECTOR", "")
         refusal_range_raw = env_clean("REFUSAL_LAYER_RANGE", "")
+        refusal_decode_only = env_clean("REFUSAL_DECODE_ONLY", "OFF").upper() in ("ON", "TRUE", "1")
         fit_max_raw = env_clean("FIT_MAX_TOKENS", "ON").upper()
         think_loop = int(env_clean("THINKING_LOOP_TOKENS", "64") or "64")
         cache_evict = env_clean("CACHE_EVICTION", "value").lower()
@@ -194,9 +196,10 @@ services:
         else:
             mdl.pop("vision", None)
 
-        for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"):
+        for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir", "adapter"):
             eng.pop(k, None)
-        refusal_on = (is_qwen_fn or is_qwen4 or is_muse) and refusal_raw in ("ON", "TRUE", "1")
+        mdl.pop("adapter", None)
+        refusal_on = (is_qwen_fn or is_qwen4 or is_muse or bool(refusal_vec)) and refusal_raw in ("ON", "TRUE", "1")
         refusal_range = [1, 51] if is_muse else ([12, 29] if is_qwen4 else [4, 44])
         if refusal_range_raw:
             parts = refusal_range_raw.replace(",", " ").replace(":", " ").replace("-", " ").split()
@@ -214,10 +217,10 @@ services:
                 vec_path = "/models/" + vec_name
             else:
                 vec_path = "/data/control-vectors/" + vec_name
-            eng["control-vector-scaled"] = f"{vec_path}:{refusal_scale}"
-            eng["control-vector-layer-range"] = refusal_range
-            eng["cvec-mode"] = "project"
-            eng["cvec-dir"] = "per-layer"
+            ad = {"file": vec_path, "scale": float(refusal_scale), "layers": refusal_range, "mode": "project"}
+            if refusal_decode_only:
+                ad["decode-only"] = True
+            mdl["adapter"] = ad
 
         mdl["fit-max-tokens"] = fit_max_raw in ("ON", "TRUE", "1")
         mdl["thinking-loop-tokens"] = think_loop

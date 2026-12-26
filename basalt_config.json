@@ -8,7 +8,7 @@
       "gpu-mode": "peer",
       "kv": "int8",
       "max-context": 262144,
-      "parallel": 2,
+      "max-running": 2,
       "vision": "dynamic",
       "fit-max-tokens": true,
       "thinking-loop-tokens": 64

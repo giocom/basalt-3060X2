@@ -88,7 +88,8 @@ public:
     void forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                     const std::function<void(int, float*, int, int, cudaStream_t, bool,
                                              const std::function<void(int, int)>&,
-                                             const std::function<void(int, int)>&)>& allreduce);
+                                             const std::function<void(int, int)>&)>& allreduce,
+                    int adapter = -1);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     int32_t* pos_rows() const;
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)

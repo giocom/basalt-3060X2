@@ -388,6 +388,18 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (const char* off = no_adapters(pack_, req); off != nullptr) return {model::Status::Error, core::refuse_settings(off)};
         if (!adapter::cost(adapter_places(pack_.geo), req.adapters, adapter_cost, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
         if (!bank_.read(adapter_places(pack_.geo), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+        if (req.gpus.mode == program::GpuMode::Tensor && req.gpus.cards.size() > 1) {
+            const int n_lay = pack_.geo.n_layers;
+            for (int p = 0; p < bank_.stride(); ++p) {
+                if (!bank_.touches(p)) continue;
+                const int l = p / (int) At::kCount;
+                const int k = p % (int) At::kCount;
+                if (l >= n_lay || k != (int) At::Stream) {
+                    return {model::Status::Error,
+                            core::refuse_settings("--adapter: Muse-Glimmer gpu-mode tensor supports residual-stream control vectors only")};
+                }
+            }
+        }
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     flags_ = req;
@@ -593,12 +605,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     load_dev_ = device_;
     if (adapters() != nullptr) {
-        if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return fail(err);
-        if (bank_.touches(embed_place(g))) {
-            const std::vector<float> one((size_t) E, 1.0f);
-            ones_ = (float*) device_buf((uint64_t) E * 4);
-            if (!ones_ || core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-                return fail("out of device memory for the adapters");
+        if (tp_) {
+            for (int r = 0; r < 2; ++r) {
+                const core::OnDevice on(tp_devs_[r]);
+                if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return fail(err);
+            }
+        } else {
+            if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return fail(err);
+            if (bank_.touches(embed_place(g))) {
+                const std::vector<float> one((size_t) E, 1.0f);
+                ones_ = (float*) device_buf((uint64_t) E * 4);
+                if (!ones_ || core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                    return fail("out of device memory for the adapters");
+            }
         }
     }
 

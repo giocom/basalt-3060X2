@@ -639,7 +639,8 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                             cudaStream_t st,
                             const std::function<void(int, float*, int, int, cudaStream_t, bool,
                                                      const std::function<void(int, int)>&,
-                                                     const std::function<void(int, int)>&)>& allreduce) {
+                                                     const std::function<void(int, int)>&)>& allreduce,
+                            int adapter) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& rg = m.rank_geo();
     const int E = rg.n_embd;
@@ -660,6 +661,15 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
     const bool skip_last_tail = m.flags().prompt_skip && (rg.n_layers > 1) && !last_is_tap;
     const bool can_slice_kv_i8 =
         skip_last_tail && (2 * kd >= 256) && ((2 * kd) & 127) == 0 && ((2 * qd) & 127) == 0 && E >= 256 && E <= 8192;
+
+    const auto steer_stream = [&](int l, float* dst, int nr) {
+        if (adapter < 0 || !m.adapters()) return;
+        const int pl = place_of(l, At::Stream);
+        if (m.adapters()->host(pl, adapter) == nullptr) return;
+        const adapter::Step on{pl, dst, E};
+        adapter::chunk(*m.adapters(), m.device_of(rank), adapter, {&on, 1}, dst,
+                       adapter::Num::F32, adapter::Num::F32, nr, ad_z_, st);
+    };
 
     if (m.pack().has_stq) {
         const StqPromptMode smode = stq_prompt_mode();
@@ -776,6 +786,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                         fe.x = x_ + (size_t) ob * E, fe.mlp = mlp_ + (size_t) ob * E;
                         fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                         ffn_end(fe, nb, E, st);
+                        steer_stream(l, fe.x, nb);
                         if (l + 1 < rg.n_layers) {
                             run_qgkv(l + 1, ob, nb, skip_last_tail && (l + 1 == rg.n_layers - 1));
                         }
@@ -787,6 +798,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                     fe.x = x_ + (size_t) offA * E, fe.mlp = mlp_ + (size_t) offA * E;
                     fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                     ffn_end(fe, rowsA, E, st);
+                    steer_stream(l, fe.x, rowsA);
                 }
                 if (l + 1 < rg.n_layers) {
                     run_qgkv(l + 1, offA, rowsA, skip_last_tail && (l + 1 == rg.n_layers - 1));
@@ -851,6 +863,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
             FfnEnd fe;
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
             ffn_end(fe, rows, E, st);
+            steer_stream(l, fe.x, rows);
             if (rank == 0) {
                 for (int j = 0; j < kTaps; ++j)
                     if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
@@ -973,6 +986,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                     fe.x = x_ + (size_t) ob * E, fe.mlp = mlp_ + (size_t) ob * E;
                     fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                     ffn_end(fe, nb, E, st);
+                    steer_stream(l, fe.x, nb);
                     if (l + 1 < rg.n_layers) {
                         const LayerWeights& wn = m.layer(l + 1, rank);
                         fp4d::rms_norm_quantize_i8(x_ + (size_t) ob * E, wn.attn_norm, rg.rms_eps, nb, E,
@@ -997,6 +1011,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
                 fe.x = x_ + (size_t) offA * E, fe.mlp = mlp_ + (size_t) offA * E;
                 fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
                 ffn_end(fe, rowsA, E, st);
+                steer_stream(l, fe.x, rowsA);
             }
             if (l + 1 < rg.n_layers) {
                 const LayerWeights& wn = m.layer(l + 1, rank);
@@ -1063,6 +1078,7 @@ void PromptPath::forward_tp(int rank, int rows, int64_t pos0, const int32_t* pos
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
         ffn_end(fe, rows, E, st);
+        steer_stream(l, fe.x, rows);
         if (l + 1 < rg.n_layers)
             fp4d::rms_norm_quantize(x_, m.layer(l + 1, rank).attn_norm, rg.rms_eps, rows, E, a4_, gs_, nullptr, st);
         if (rank == 0) {
