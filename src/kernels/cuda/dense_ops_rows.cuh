@@ -381,7 +381,7 @@ constexpr int GP_S = 8, GP_TT = 64;
 #else
 constexpr int GP_S = 1, GP_TT = 64;
 #endif
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
 #if BASALT_CUDA_CC >= 90
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)

@@ -58,7 +58,7 @@ bool TpShared::init(const MuseGlimmerModel& m, Shared& sh0, int rows, std::strin
             return false;
         }
         sh = std::make_unique<Shared>();
-        if (!sh->init(m, rows, false, err, true, /*tp_rank=*/1) || !sh->prompt.init(m, err, /*tp_rank=*/1)) {
+        if (!sh->init(m, rows, Shared::Role::Later, err, /*tp_rank=*/1) || !sh->prompt.init(m, err, /*tp_rank=*/1)) {
             err = "CUDA" + std::to_string(devs[1]) + ": " + err;
             return false;
         }
@@ -291,7 +291,7 @@ KvSegs Session::kv_segs_rank(int rank, int l) const {
     return s;
 }
 
-void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
+void Session::tp_layers(int rank, Shared& x, int rows, cudaStream_t st, bool tree) {
     const Geometry& rg = m_.rank_geo();
     const int E = rg.n_embd;
     const int64_t qd = (int64_t) rg.n_head * rg.hd;
@@ -324,7 +324,7 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
+        a.max_keys = s.window > 0 ? s.window : m_.context();
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
@@ -366,23 +366,7 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
         const bool has_next = (l + 1 < rg.n_layers);
-        const bool steer = m_.cvec().covers(l);
-        if (steer) {
-            if (use_fused) {
-                tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps, nullptr, 0.0f, nullptr, nullptr, rows, E, sy, st);
-            } else {
-                tp_allreduce_f32(x.mlp, x.mlp, rows * E, sy, st);
-                FfnEnd fe;
-                fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = rg.post_eps, fe.eps = rg.rms_eps;
-                ffn_end(fe, rows, E, st);
-            }
-            m_.cvec().apply(x.x, l, rows, E, st);
-            if (has_next) {
-                wg::norm_pack(x.x, m_.layer(l + 1, rank).attn_norm, rg.rms_eps, E, rows, x.act, nullptr, st);
-            } else {
-                wg::norm_pack(x.x, m_.output_norm(rank), rg.rms_eps, E, rows, x.act, x.xn, st);
-            }
-        } else if (use_fused) {
+        if (use_fused) {
             tp_allreduce_norm(x.mlp, x.x, w.post_ffw, rg.post_eps,
                               has_next ? m_.layer(l + 1, rank).attn_norm : m_.output_norm(rank), rg.rms_eps,
                               has_next ? x.act : nullptr, has_next ? nullptr : x.xn,
@@ -407,7 +391,7 @@ void Session::tp_layers(int rank, Shared& x, int rows, int64_t full_keys, cudaSt
     }
 }
 
-void Session::tp_rank_body(int rank, int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::tp_rank_body(int rank, int rows, int head, float* logits, bool tree) {
     Shared& x = rank == 0 ? *x_ : *sh_->tp->sh;
     const cudaStream_t st = rank == 0 ? stream_ : sh_->tp->stream;
     const TpSync& sy = sh_->tp->sync[rank];
@@ -422,7 +406,7 @@ void Session::tp_rank_body(int rank, int rows, int head, int64_t full_keys, floa
     tp_bcast_f32(rank == 0 ? x.x : nullptr, rank == 1 ? x.x : nullptr, rows * E, sy, st);
     wg::norm_pack(x.x, m_.layer(0, rank).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
 
-    tp_layers(rank, x, rows, full_keys, st, tree);
+    tp_layers(rank, x, rows, st, tree);
 
     if (head <= 0) return;
 
@@ -442,7 +426,7 @@ void Session::tp_rank_body(int rank, int rows, int head, int64_t full_keys, floa
     }
 }
 
-bool Session::tp_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, bool tree, std::string& err) {
+bool Session::tp_window(int rows, int head, float* logits, uint64_t shape, bool tree, std::string& err) {
     TpShared& tp = *sh_->tp;
     if (tp_sync_timed_out(tp.sync[0]) || tp_sync_timed_out(tp.sync[1])) {
         std::string rerr;
@@ -475,7 +459,7 @@ bool Session::tp_window(int rows, int head, int64_t full_keys, float* logits, ui
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) full_keys, (uint64_t) rows};
+        key = {(uint64_t) m_.context(), (uint64_t) rows};
         for (int i = 0; i < view_->n; ++i)
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
         gs = tp.batch.find(key);
@@ -491,7 +475,7 @@ bool Session::tp_window(int rows, int head, int64_t full_keys, float* logits, ui
             const core::OnDevice on(m_.device_of(r));
             const cudaStream_t st = r == 1 ? tp.stream : stream_;
             if (!fresh[(size_t) r].begin(st, err)) return false;
-            tp_rank_body(r, rows, head, full_keys, logits, tree);
+            tp_rank_body(r, rows, head, logits, tree);
             if (!fresh[(size_t) r].end(st, err)) return false;
         }
         if (view_) gs = &tp.batch.insert(std::move(key), std::move(fresh));

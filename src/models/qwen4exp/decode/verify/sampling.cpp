@@ -1,4 +1,6 @@
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -68,8 +70,13 @@ bool Verifier::set_hanja_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+bool Verifier::head_adapted() const {
+    return (last_batch_ ? adapted_ : ss_->adapter >= 0) && g_->adapters->touches(models::qwen4exp::head_place(*g_));
+}
+
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
+    if (head_adapted()) return 0;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr || sampling_.hanja_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
@@ -118,11 +125,7 @@ bool Verifier::head_exact_again() const {
             basalt::kernels::i8p_head_slice(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, tp_r0_, xq_, last_t_,
                                             head_logits_, (int) n_vocab_, cs_);
         }
-        basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
-        if (tp_r1_rows_ != nullptr)
-            cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
-                              (size_t) tp_r1_ * sizeof(float), (size_t) tp_r1_ * sizeof(float), (size_t) last_t_,
-                              cudaMemcpyDefault, cs_);
+        basalt::kernels::tp_wait_logits(*tp_sync_, cs_, tp_r1_rows_, head_logits_, last_t_, tp_r0_, tp_r1_);
         head_screened_ = false;
         return cudaPeekAtLastError() == cudaSuccess;
     }
@@ -139,6 +142,7 @@ bool Verifier::head_exact_again() const {
 
 bool Verifier::exact_head_rows(int T, std::string& err) {
     using namespace basalt::kernels;
+    if (head_adapted()) return true;   // exact as recorded, and the head alone has not the adapter's step
     if (head_screened_) {
         if (head_exact_again()) return true;
         err = "verify head: the exact pass failed";

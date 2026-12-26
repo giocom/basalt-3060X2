@@ -49,11 +49,15 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
+        f.call_note = " constrain=";
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
@@ -71,67 +75,25 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    bool kv_resident_host() const override { return true; }
+    bool kv_resident_auto() const override { return true; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
     }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args,
-                    program::CommonOptions& o, int& code) const override {
-        using model::Flag;
-        const std::string text = value.text != nullptr ? value.text : "";
-        switch (row.id) {
-        case Flag::control_vector:
-            o.cvec.files.push_back({text, 1.0f});
-            return true;
-        case Flag::control_vector_scaled: {
-            std::stringstream list(args.next(row.name));
-            std::string item;
-            while (std::getline(list, item, ',')) {
-                const size_t colon = item.rfind(':');
-                char* end = nullptr;
-                const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-                if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                    basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
-                    code = 2;
-                    return true;
-                }
-                o.cvec.files.push_back({item.substr(0, colon), sc});
-            }
-            return true;
-        }
-        case Flag::control_vector_layer_range: {
-            model::FlagValue first, last;
-            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
-            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
-            o.cvec.first = (int) first.number;
-            o.cvec.last = (int) last.number;
-            return true;
-        }
-        case Flag::cvec_mode:
-            o.cvec.mode = text == "project" ? 0 : 1;
-            return true;
-        case Flag::cvec_dir: {
-            const std::string d = args.next(row.name);
-            if (d == "per-layer") {
-                o.cvec.single = -1;
-            } else if (d.rfind("single:", 0) == 0) {
-                model::FlagValue layer;
-                if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
-                o.cvec.single = (int) layer.number;
-            } else {
-                basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str());
-                code = 2;
-                return true;
-            }
-            return true;
-        }
-        default:
-            return false;
-        }
-    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
+        if (o.prompt_cache_every % kCheckpointGrid != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);
+            return 2;
+        }
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt museglimmer", "--kv-resident %lld: museglimmer supports 0, host, or auto",
+                               (long long) o.kv_resident);
+            return 2;
+        }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
