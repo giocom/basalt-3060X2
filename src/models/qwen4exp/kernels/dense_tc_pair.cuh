@@ -143,17 +143,24 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const int lt = second ? tile - nt0 : tile;
         const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
         const int rows = min(16, m.n_out - lt * 16);
-        const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
-#if __CUDA_ARCH__ >= 900
-        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
-        const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
-        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                     ::"r"(sb), "l"(m.w + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
-#else
+        const uint32_t exact = (uint32_t) (rows * row_bytes);
+        const uint32_t bulk = exact & ~15u;
         uint8_t* const dst = slots + (size_t) (i & 1) * slot_bytes;
         const uint8_t* const src = m.w + (size_t) lt * 16 * row_bytes;
-        for (uint32_t off = (uint32_t) tid * 16u; off < bytes; off += 256u * 16u) {
+#if __CUDA_ARCH__ >= 900
+        for (uint32_t o = bulk; o < exact; o += 4)
+            *reinterpret_cast<uint32_t*>(dst + o) = *reinterpret_cast<const uint32_t*>(src + o);
+        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(dst);
+        const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bulk) : "memory");
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                     ::"r"(sb), "l"(src), "r"(bulk), "r"(bb) : "memory");
+#else
+        if (tid == 0) {
+            for (uint32_t o = bulk; o < exact; o += 4)
+                *reinterpret_cast<uint32_t*>(dst + o) = *reinterpret_cast<const uint32_t*>(src + o);
+        }
+        for (uint32_t off = (uint32_t) tid * 16u; off < bulk; off += 256u * 16u) {
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
                          :: "r"((unsigned) __cvta_generic_to_shared(dst + off)), "l"(src + off) : "memory");
         }
