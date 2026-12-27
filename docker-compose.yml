@@ -163,7 +163,8 @@ services:
                 if os.path.exists("/data/.cache/basalt/mistral5-29x512.prof"):
                     eng["expert-profile"] = "/data/.cache/basalt/mistral5-29x512.prof"
         elif is_qwen4:
-            eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
+            qwen_tag = alias or "qwen4"
+            eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{qwen_tag}.prof"
         if (is_qwen_fn or is_qwen4 or is_deepseek or is_hy4) and ple_io in ("ram", "direct"):
             eng["ple-io"] = ple_io
         if expert_profile:
@@ -253,11 +254,20 @@ services:
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         stq_prompt_str = env_clean("BASALT_STQ_PROMPT_MODE", "") or "f16b(default)"
+        pool_str = eng.get("pool-workers", "auto")
+        kv_str = mdl.get("kv", "default")
+        spec_win = eng.get("spec", "default")
+        vis_str = mdl.get("vision", "off")
+        ple_str = eng.get("ple-io", "direct")
+        drf_str = eng.get("drafter", "auto")
+        prof_str = eng.get("expert-profile", "auto")
+        rprior_str = eng.get("route-prior", "off")
+        rskip_str = eng.get("route-tail-skip", "off")
         print(
-            f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={eng.get("pool-workers", "auto")} "
-            f"max-context={max_len} kv={mdl.get("kv", "default")} spec={spec_mode}(win={eng.get("spec", "default")}) "
-            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
-            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} profile={eng.get('expert-profile', 'auto')} rprior={eng.get('route-prior', 'off')} rskip={eng.get('route-tail-skip', 'off')} stq-prompt={stq_prompt_str}",
+            f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={pool_str} "
+            f"max-context={max_len} kv={kv_str} spec={spec_mode}(win={spec_win}) "
+            f"vision={vis_str} ple-io={ple_str} drafter={drf_str} hanja={hanja_str} refusal={refusal_str} "
+            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} profile={prof_str} rprior={rprior_str} rskip={rskip_str} stq-prompt={stq_prompt_str}",
             flush=True,
         )
         '
