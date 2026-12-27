@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -29,11 +30,16 @@ bool Verifier::capture_batch_rows(int R, std::string& err) {
 
 bool Verifier::capture_batch(int R, std::string& err) {
     const uint64_t key = bkey(R);
-    cudaGraphExec_t& ex = exec_bm_[key];
-    if (ex != nullptr) return true;
+    if (auto it = exec_bm_.find(key); it != exec_bm_.end() && it->second != nullptr) return true;
     size_t free_before = 0, total_b = 0;
     cudaDeviceSynchronize();
     basalt::core::gpu_mem_info(&free_before, &total_b);
+    // Keep headroom for transient prefill/mmq scratch allocations before instantiating another batch graph.
+    constexpr size_t kBatchGraphFreeFloor = 32ull << 20;
+    while (free_before < kBatchGraphFreeFloor && evict_batch_graph(R)) {
+        basalt::core::gpu_mem_info(&free_before, &total_b);
+    }
+    cudaGraphExec_t& ex = exec_bm_[key];
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {
@@ -174,7 +180,9 @@ bool Verifier::capture_commit_gdn_batch(int R, std::string& err) {
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
     ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+    ga.conv_only = fold_ != nullptr ? 1 : 0;   // the fold: the kept rows wait in P (gdn_fold.cpp)
     gdn_commit_layers_seg(ga, cs_, kCommitSegBlocks, batch_seg_max_);
+    if (fold_ != nullptr) fold_record_commit(R, cs_);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (ce != cudaSuccess) {

@@ -86,27 +86,10 @@ constexpr int kMxfp4 = 39;
 
 }  // namespace
 
-bool f32_tensor_is_bf16_exact(int fd, uint64_t off, uint64_t bytes) {
-    if (bytes == 0 || (bytes & 3u) != 0) return false;
-    constexpr uint64_t kChunk = 1ull << 20;
-    std::vector<uint32_t> buf((size_t) std::min<uint64_t>(bytes, kChunk) / 4);
-    uint64_t done = 0;
-    while (done < bytes) {
-        const uint64_t n = std::min<uint64_t>(bytes - done, kChunk);
-        if (!platform::pread_all(fd, buf.data(), (size_t) n, off + done)) return false;
-        const size_t cnt = (size_t) (n / 4);
-        for (size_t i = 0; i < cnt; ++i) {
-            if ((buf[i] & 0xFFFFu) != 0u) return false;
-        }
-        done += n;
-    }
-    return true;
-}
-
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -128,35 +111,6 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
         return false;
     }
     return true;
-}
-
-void DsModel::probe_bf16_routers() {
-    bf16_routers_.clear();
-    int total_r = 0, bf16_r = 0;
-    uint64_t saved = 0;
-    for (const auto& [name, t] : pack_.tensors) {
-        if (name.find("ffn_gate_inp.weight") == std::string::npos) continue;
-        ++total_r;
-        if (t.type == 30) {
-            bf16_routers_.insert(name);
-            ++bf16_r;
-            saved += t.bytes;   // avoids widening to F32
-        } else if (t.type == 0 && f32_tensor_is_bf16_exact(embd_fd_, t.offset, t.bytes)) {
-            bf16_routers_.insert(name);
-            ++bf16_r;
-            saved += t.bytes / 2;
-        }
-    }
-    if (bf16_r > 0) {
-        basalt::log::info("basalt deepseek41", "routers: %d/%d stored as lossless BF16 (saved %.1f MiB VRAM)",
-                          bf16_r, total_r, (double) saved / (1024.0 * 1024.0));
-    }
-}
-
-uint64_t DsModel::dev_bytes_of(const std::string& name, const TensorRef& t) const {
-    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    if (bf16_routers_.count(name)) return t.type == 0 ? t.bytes / 2 : t.bytes;
-    return t.bytes;
 }
 
 void DsModel::clear_shared_prefill() const {
@@ -196,9 +150,9 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // Lossless BF16 router storage (keeps native BF16 or shrinks exact BF16-in-F32 via Conv::Bf16High).
-        const bool shrink_bf16 = t.type == 0 && bf16_routers_.count(name) != 0;
-        if (shrink_bf16) {
+        // Keep BF16 routers natively in BF16 and narrow verified exact-BF16 F32 routers via Bf16High.
+        const bool narrow_router = t.type == 0 && router_bf16_.count(name) != 0;
+        if (narrow_router) {
             d.type = 30;
             d.bytes = t.bytes / 2;
         }
@@ -216,7 +170,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = shrink_bf16 ? core::Conv::Bf16High : core::Conv::Copy;
+        it.conv = narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -582,7 +536,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += dev_bytes_of(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -592,7 +546,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += dev_bytes_of(name, t);
+            head_side += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -835,7 +789,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
-    probe_bf16_routers();
+    router_bf16_.clear();
+    for (const auto& [name, t] : pack_.tensors) {
+        if (t.type == 0 && is_router_weight(name)) {
+            bool exact = false;
+            if (!f32_range_is_bf16(embd_fd_, t.offset, t.bytes, exact, err))
+                return {model::Status::Error, "deepseek41: " + name + ": " + err};
+            if (exact) router_bf16_.insert(name);
+        }
+    }
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
