@@ -91,7 +91,7 @@ public:
     // session_bufs.cpp
     bool build_scratch(Scratch& sc, std::string& err);
     void adopt(Scratch& sc);
-    bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
+    bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr, bool for_prompt = false);
     static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
@@ -242,6 +242,14 @@ private:
     bool q8_ok(const DevTensor* w, int n_in, int n_out, int R) const;
     int q8_max_rows(int n_in) const;
     uint16_t* q8_sc_get(const DevTensor* w, int n_in, int n_out);
+#if BASALT_CUDA_CC < 90
+    bool q8_f16_ok(const DevTensor* w, int n_in, int n_out, int R) const;
+    void q8_f16_gemm_act(const DevTensor* w, const uint16_t* act_f16, uint16_t* w_buf, size_t w_buf_bytes,
+                         float* y, int n_in, int n_out, int nb);
+    void q8_f16_gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R);
+    void q8_f16_gemm_gated(const DevTensor* w, const float* g, const float* x, bool is_swiglu,
+                           float* y, int n_in, int n_out, int R);
+#endif
     void q8p_mmvq(const DevTensor* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols);
     static bool q8p_pair(const DevTensor* a, const DevTensor* b) {
         return a && b && a->q8_planes && b->q8_planes && a->q8_planes_base && a->q8_planes_base == b->q8_planes_base;
@@ -613,6 +621,7 @@ private:
     size_t q8_sc_at_ = 0;
     int xq_n_type_ = -1;
     bool xq_n_q8p_ = false;
+    bool xq_n_f16_ = false;
     int32_t *hid_pin_ = nullptr;
     bool prompt_pinned_ = false;   // the pinned prompt staging is in use (every expert on the main card)
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};

@@ -58,7 +58,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // --gpu-mode peer: a chunk of 64 rows or more hands the second card its own resident experts plus a rate-balanced
     // share of the RAM ones; under that, the per-layer activation copy and the row returns cost more than they save
     StqPeerPrefill* const sp = R >= 64 ? stq_peer_for(tl) : nullptr;
-    std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+    std::vector<ActiveExp> res_small, ram_small, other, peer_list, ram_list;
     double main_bytes = 0.0;
     for (int e = 0; e < NE; ++e) {
         const int64_t ne = (int64_t) (by_off_[(size_t) e + 1] - by_off_[(size_t) e]);
@@ -116,7 +116,19 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 peer_f16_ok = true;
             }
         }
-        if (const prefill::ShareRates* rates = tier_->share_rates_for(tl)) {
+        prefill::ShareRates split_rates{};
+        const prefill::ShareRates* rates = tier_->share_rates_for(tl);
+        if (!rates && split_) {
+            // Symmetric dual-card split prefill: both cards have independent PCIe 3.0 x16 links (~10.4 GB/s each)
+            // and 12.3 GB/s P2P; plan_stq_peer_split hands smallest-row RAM experts to the idle card so P2P return
+            // stays tiny while offloading ~45-50% of RAM weight bytes and dequant/GEMM work.
+            split_rates.link0 = 10.3e9;
+            split_rates.link1 = 10.3e9;
+            split_rates.rows0 = 1.6e6;
+            split_rates.rows1 = 1.6e6;
+            rates = &split_rates;
+        }
+        if (rates) {
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
@@ -164,6 +176,15 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // experts' work. file_mu_ keeps the ring's thread off the reader and its buffers (in a pack of mixed layers it may be
     // copying the next one's experts); a return below first waits for the batch that is out, which writes the buffers.
     std::vector<ActiveExp> file_exps = split_file_experts(other);
+    if (stq_v8_max_rows_ >= kStqFusedRows) {
+        std::vector<ActiveExp> rem;
+        rem.reserve(other.size());
+        for (ActiveExp& ae : other) {
+            if (!ae.src.dev && ae.src.pinned && ae.ne <= kStqFusedRows) ram_small.push_back(ae);
+            else rem.push_back(ae);
+        }
+        other.swap(rem);
+    }
     struct FileGuard {
         core::FileReads& reads;
         std::unique_lock<std::mutex> lk;
@@ -221,6 +242,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         }
     };
     assign_rows(res_small);
+    assign_rows(ram_small);
     assign_rows(other);
     assign_rows(file_exps);
     if (sp) assign_rows(peer_list);
@@ -272,106 +294,125 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         n_peer_rows_ += prows;
     }
 
-    // Phase 1: the card's VRAM-resident small experts (ne <= kStqFusedRows) batch into grouped v8 launches -- one
-    // exl3_in/mid/out pass across every rate per batch, its rows landing at their assigned places in pair_rows_,
-    // with gu_ as the grouped kernel's scratch (its rows fit by stq_v8_max_rows_).
-    if (!res_small.empty()) {
+    // Phase 1 & Phase 1b: small experts (ne <= kStqFusedRows) batch into grouped v8 launches -- both VRAM-resident
+    // (`res_small`) and pinned-RAM (`ram_small`, staged up to kStageExperts blobs per double-buffered slot on copy_).
+    // Batching ram_small replaces thousands of single-expert (ng=1) launches with coalesced band-pair v8 kernels.
+    if (!res_small.empty() || !ram_small.empty()) {
         const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(L, F);
         uint32_t* const hp_base = stq_v8_h_[buf];
-        const size_t v8_host_cap = std::max<size_t>(kMaxV8Words, (size_t) 8 * (size_t) NE + 32);
+        const size_t v8_host_cap = std::max<size_t>(kMaxV8Words, (size_t) 10 * (size_t) NE + 256);
         const int64_t p1_max_rows = std::min<int64_t>(stq_v8_max_rows_, kLaunchRows);
         size_t plan_off = 0;
-        for (size_t b0 = 0; b0 < res_small.size();) {
-            size_t b1 = b0;
-            int64_t batch_rows = 0;
-            while (b1 < res_small.size() && (b1 - b0) < 256 && batch_rows + res_small[b1].ne <= p1_max_rows) {
-                batch_rows += res_small[b1].ne;
-                ++b1;
-            }
-            const int ng = (int) (b1 - b0);
-            const int64_t batch_pos = res_small[b0].pos;
-            std::vector<unsigned long long> ptr((size_t) ng);
-            std::vector<int32_t> gstart((size_t) ng + 1);
-            std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
-            std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
-            std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
-            int32_t row_cur = 0;
-            for (int g = 0; g < ng; ++g) {
-                const ActiveExp& ae = res_small[b0 + (size_t) g];
-                ptr[(size_t) g] = (unsigned long long) ae.src.dev;
-                gstart[(size_t) g] = row_cur;
-                row_cur += (int32_t) ae.ne;
-                vec_off[(size_t) g] = (uint32_t) (ae.Lb.bytes - vec_bytes);
-                dn_off[(size_t) g] = (uint32_t) ae.Lb.down_off;
-            }
-            gstart[(size_t) ng] = row_cur;
-            kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
-            int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
-            for (int g0 = 0; g0 < ng; ++g0) {
-                if (!gdone[(size_t) g0]) {
-                    if (n_gu >= kStqMaxBuckets) {
-                        err = "too many distinct STQ gate/up rates in a prompt batch";
-                        return false;
-                    }
-                    const int t = res_small[b0 + (size_t) g0].Lb.gu_type;
-                    const int off = gpos;
-                    for (int g = g0; g < ng; ++g)
-                        if (!gdone[(size_t) g] && res_small[b0 + (size_t) g].Lb.gu_type == t) {
-                            gdone[(size_t) g] = 1;
-                            gu_idx[(size_t) gpos++] = g;
-                        }
-                    gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].Lb.up_off};
+
+        auto run_v8_list = [&](const std::vector<ActiveExp>& list, bool stage_ram) -> bool {
+            const size_t max_batch_exps = stage_ram ? (size_t) kStageExperts : (size_t) 256;
+            for (size_t b0 = 0; b0 < list.size();) {
+                size_t b1 = b0;
+                int64_t batch_rows = 0;
+                while (b1 < list.size() && (b1 - b0) < max_batch_exps && batch_rows + list[b1].ne <= p1_max_rows) {
+                    batch_rows += list[b1].ne;
+                    ++b1;
                 }
-                if (!ddone[(size_t) g0]) {
-                    if (n_d >= kStqMaxBuckets) {
-                        err = "too many distinct STQ down rates in a prompt batch";
-                        return false;
+                const int ng = (int) (b1 - b0);
+                const int64_t batch_pos = list[b0].pos;
+                Stage& BT = stage_[launch_++ & 1];
+                if (stage_ram) {
+                    cudaStreamWaitEvent(copy_, BT.done, 0);
+                    for (int g = 0; g < ng; ++g) {
+                        const ActiveExp& ae = list[b0 + (size_t) g];
+                        cudaMemcpyAsync(BT.blobs + (size_t) g * stride_, ae.src.pinned, (size_t) ae.ebytes,
+                                        cudaMemcpyHostToDevice, copy_);
+                        ++n_stage_bus_;
                     }
-                    const int t = res_small[b0 + (size_t) g0].Lb.d_type;
-                    const int off = dpos;
-                    for (int g = g0; g < ng; ++g)
-                        if (!ddone[(size_t) g] && res_small[b0 + (size_t) g].Lb.d_type == t) {
-                            ddone[(size_t) g] = 1;
-                            d_idx[(size_t) dpos++] = g;
-                        }
-                    d_b[n_d++] = {t, off, dpos - off, 0};
+                    cudaEventRecord(BT.copied, copy_);
+                    cudaStreamWaitEvent(st, BT.copied, 0);
                 }
+                std::vector<unsigned long long> ptr((size_t) ng);
+                std::vector<int32_t> gstart((size_t) ng + 1);
+                std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+                std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+                std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+                int32_t row_cur = 0;
+                for (int g = 0; g < ng; ++g) {
+                    const ActiveExp& ae = list[b0 + (size_t) g];
+                    ptr[(size_t) g] = stage_ram
+                                          ? (unsigned long long) (BT.blobs + (size_t) g * stride_)
+                                          : (unsigned long long) ae.src.dev;
+                    gstart[(size_t) g] = row_cur;
+                    row_cur += (int32_t) ae.ne;
+                    vec_off[(size_t) g] = (uint32_t) (ae.Lb.bytes - vec_bytes);
+                    dn_off[(size_t) g] = (uint32_t) ae.Lb.down_off;
+                }
+                gstart[(size_t) ng] = row_cur;
+                kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+                int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                for (int g0 = 0; g0 < ng; ++g0) {
+                    if (!gdone[(size_t) g0]) {
+                        if (n_gu >= kStqMaxBuckets) {
+                            err = "too many distinct STQ gate/up rates in a prompt batch";
+                            return false;
+                        }
+                        const int t = list[b0 + (size_t) g0].Lb.gu_type;
+                        const int off = gpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!gdone[(size_t) g] && list[b0 + (size_t) g].Lb.gu_type == t) {
+                                gdone[(size_t) g] = 1;
+                                gu_idx[(size_t) gpos++] = g;
+                            }
+                        gu_b[n_gu++] = {t, off, gpos - off, list[b0 + (size_t) g0].Lb.up_off};
+                    }
+                    if (!ddone[(size_t) g0]) {
+                        if (n_d >= kStqMaxBuckets) {
+                            err = "too many distinct STQ down rates in a prompt batch";
+                            return false;
+                        }
+                        const int t = list[b0 + (size_t) g0].Lb.d_type;
+                        const int off = dpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!ddone[(size_t) g] && list[b0 + (size_t) g].Lb.d_type == t) {
+                                ddone[(size_t) g] = 1;
+                                d_idx[(size_t) dpos++] = g;
+                            }
+                        d_b[n_d++] = {t, off, dpos - off, 0};
+                    }
+                }
+                const size_t off_start = 2 * (size_t) ng;
+                const size_t off_ng = off_start + (size_t) ng + 1;
+                const size_t off_vec = off_ng + 1;
+                const size_t off_dn = off_vec + (size_t) ng;
+                const size_t off_gui = off_dn + (size_t) ng;
+                const size_t off_di = off_gui + (size_t) ng;
+                const size_t total_words = off_di + (size_t) ng;
+                if (total_words > (size_t) kMaxV8Words || plan_off + total_words > v8_host_cap) {
+                    err = "the STQ prompt's v8 plan staging is too small";
+                    return false;
+                }
+                uint32_t* const hp = hp_base + plan_off;
+                std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
+                std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
+                hp[off_ng] = (uint32_t) ng;
+                std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
+                std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
+                cudaMemcpyAsync(BT.tok, tok_h + batch_pos, (size_t) batch_rows * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(ex_plan_, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                auto* const dp = (uint32_t*) ex_plan_;
+                kernels::exl3_expert_grouped_v8(L, F, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                pair_ident_ + batch_pos, BT.tok, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, xlat_, gu_,
+                                                pair_rows_, st, limit);
+                if (stage_ram) cudaEventRecord(BT.done, st);
+                plan_off = (plan_off + total_words + 1) & ~(size_t) 1;
+                b0 = b1;
             }
-            // [ptr(2*ng) | gstart(ng+1) | ng(1) | vec(ng) | dn(ng) | gui(ng) | di(ng)] words: the entries' rows are
-            // pair_rows_' identity rows behind batch_pos, their tokens in this batch's staged rows
-            const size_t off_start = 2 * (size_t) ng;
-            const size_t off_ng = off_start + (size_t) ng + 1;
-            const size_t off_vec = off_ng + 1;
-            const size_t off_dn = off_vec + (size_t) ng;
-            const size_t off_gui = off_dn + (size_t) ng;
-            const size_t off_di = off_gui + (size_t) ng;
-            const size_t total_words = off_di + (size_t) ng;
-            if (total_words > (size_t) kMaxV8Words || plan_off + total_words > v8_host_cap) {
-                err = "the STQ prompt's v8 plan staging is too small";
-                return false;
-            }
-            uint32_t* const hp = hp_base + plan_off;
-            std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
-            std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
-            hp[off_ng] = (uint32_t) ng;
-            std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
-            std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
-            std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
-            std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
-            Stage& BT = stage_[launch_++ & 1];
-            cudaMemcpyAsync(BT.tok, tok_h + batch_pos, (size_t) batch_rows * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st);
-            cudaMemcpyAsync(ex_plan_, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
-            auto* const dp = (uint32_t*) ex_plan_;
-            kernels::exl3_expert_grouped_v8(L, F, (const unsigned long long*) dp,
-                                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
-                                            pair_ident_ + batch_pos, BT.tok, dp + off_vec, dp + off_dn,
-                                            (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                                            (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, xlat_, gu_,
-                                            pair_rows_, st, limit);
-            plan_off = (plan_off + total_words + 1) & ~(size_t) 1;
-            b0 = b1;
-        }
+            return true;
+        };
+        if (!run_v8_list(res_small, false)) return false;
+        if (!run_v8_list(ram_small, true)) return false;
     }
 
     // Phase 2: the rest, batched so each launch's staged token rows stay within kLaunchRows. A single hot expert

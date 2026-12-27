@@ -16,6 +16,15 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
             xn_ = xn0 + (size_t) off * E;
             mlp_ = ml0 + (size_t) off * E;
             float *gate = gu_, *up = gu_ + (size_t) n * g_.n_ff;
+#if BASALT_CUDA_CC < 90
+            if (!win(n) && xq_xn_ && q8_f16_ok(wg, E, g_.n_ff, n) && q8_f16_ok(wu, E, g_.n_ff, n)) {
+                f32_to_f16(xn_, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) n * E, stream_);
+                auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
+                auto* wb = reinterpret_cast<uint16_t*>(mmq_xq_);
+                q8_f16_gemm_act(wg, act, wb, q8_act_bytes_, gate, E, g_.n_ff, n);
+                q8_f16_gemm_act(wu, act, wb, q8_act_bytes_, up, E, g_.n_ff, n);
+            } else
+#endif
             if (!win(n) && xq_xn_ && q8_ok(wg, E, g_.n_ff, n) && q8_ok(wu, E, g_.n_ff, n)) {
                 namespace q8 = basalt::prefill::q8;
                 q8::quantize(xn_, n, E, E, xq_xn_, stream_);
@@ -33,6 +42,11 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
                 gemm_n(wu, up, g_.n_ff, n);
             }
             namespace mmq = basalt::prefill::mmq;
+#if BASALT_CUDA_CC < 90
+            if (!win(n) && q8_f16_ok(wdn, g_.n_ff, E, n)) {
+                q8_f16_gemm_gated(wdn, gate, up, /*is_swiglu=*/true, mlp_, g_.n_ff, E, n);
+            } else
+#endif
             if (!win(n) && q8_ok(wdn, g_.n_ff, E, n)) {
                 namespace q8 = basalt::prefill::q8;
                 swiglu_q8_planes(gate, up, n, g_.n_ff, mmq_xq_, stream_);
@@ -201,6 +215,19 @@ void Session::moe_head(int l, int R, bool prompt) {
     const DevTensor* wrd = T(l, "ffn_routed_down.weight");
     const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
     const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
+#if BASALT_CUDA_CC < 90
+    if (prompt && xq_xn_ && q8_f16_ok(wrd, E, L, R) && q8_f16_ok(wsg, E, g_.n_ff_exp, R) && q8_f16_ok(wsu, E, g_.n_ff_exp, R)) {
+        for (int r0 = 0; r0 < R; r0 += arows_) {
+            const int nb = std::min(arows_, R - r0);
+            f32_to_f16(xn_ + (size_t) r0 * E, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) nb * E, stream_);
+            auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
+            auto* wb = reinterpret_cast<uint16_t*>(mmq_xq_);
+            q8_f16_gemm_act(wrd, act, wb, q8_act_bytes_, xlat_ + (size_t) r0 * L, E, L, nb);
+            q8_f16_gemm_act(wsg, act, wb, q8_act_bytes_, sg + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+            q8_f16_gemm_act(wsu, act, wb, q8_act_bytes_, su + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+        }
+    } else
+#endif
     if (prompt && q8_ok(wrd, E, L, R) && q8_ok(wsg, E, g_.n_ff_exp, R) && q8_ok(wsu, E, g_.n_ff_exp, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_rd = q8_sc_get(wrd, E, L);
@@ -245,6 +272,11 @@ void Session::moe_head(int l, int R, bool prompt) {
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
     }
     const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
+#if BASALT_CUDA_CC < 90
+    if (prompt && q8_f16_ok(wsdn, g_.n_ff_exp, E, R)) {
+        q8_f16_gemm_gated(wsdn, sg, su, /*is_swiglu=*/true, sh_, g_.n_ff_exp, E, R);
+    } else
+#endif
     if (prompt && q8_ok(wsdn, g_.n_ff_exp, E, R)) {
         namespace q8 = basalt::prefill::q8;
         uint16_t* sc_dn = q8_sc_get(wsdn, g_.n_ff_exp, E);

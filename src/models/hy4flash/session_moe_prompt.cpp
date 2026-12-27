@@ -1,3 +1,4 @@
+#include "basalt/kernels/elementwise.hpp"
 // src/models/hy4flash/session_moe_prompt.cpp - Session prompt MoE: the fp4 and mmq paths, publishing and waiting for ids, read-ahead, expert groups and rows, and the joiner.
 #include "models/hy4flash/session_internal.hpp"
 
@@ -689,6 +690,136 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // On one card the bus fetches fill the cache during read-ahead. With a peer, repeat CPU misses
     // can also replace idle peer homes, so keep considering them for promotion.
     if (pd.cpu && !pd.reading && (!warm || peer)) tier_->promote(tl, lk);
+    // --gpu-mode split dual-PCIe decode assist: offload ~39% of remaining pinned RAM misses to the idle card's
+    // independent PCIe link and P2P-scatter the output rows directly into ex_rows_, running in parallel with
+    // both the active card's PCIe fetches and the CPU pool.
+    cudaEvent_t help_ev = nullptr;
+    if (split_ && exl3 && !peer && pd.cpu && !pd.reading) {
+        const int hcard = 1 - card_;
+        Scratch* const hsc = cs_[(size_t) hcard].sc.get();
+        if (hsc && hsc->help_blobs) {
+            int rem_idx[core::ExpertTier::kMaxK];
+            int n_rem = 0;
+            for (int i = 0; i < nu; ++i) {
+                if (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i] && lk.host[i] != nullptr)
+                    rem_idx[n_rem++] = i;
+            }
+            if (n_rem >= 2) {
+                std::stable_sort(rem_idx, rem_idx + n_rem, [&](int a, int b) {
+                    const int na = start[a + 1] - start[a], nb = start[b + 1] - start[b];
+                    if (na != nb) return na > nb;
+                    return el.blob_size(uniq[a]) < el.blob_size(uniq[b]);
+                });
+                const int want_help = std::min(Scratch::kHelpMaxExperts, (n_rem * 39 + 50) / 100);
+                int help_idx[Scratch::kHelpMaxExperts];
+                int k_help = 0, ne_help = 0;
+                for (int r = 0; r < n_rem && k_help < want_help; ++r) {
+                    const int i = rem_idx[r];
+                    const int nr = start[i + 1] - start[i];
+                    if (ne_help + nr > Scratch::kHelpMaxRows) continue;
+                    help_idx[k_help++] = i;
+                    ne_help += nr;
+                }
+                if (k_help > 0) {
+                    const int cur_dev = m_.card_device(card_);
+                    const int hdev = m_.card_device(hcard);
+                    if (hsc->help_in_flight) {
+                        cudaEventSynchronize(hsc->help_done);
+                        hsc->help_in_flight = false;
+                    }
+                    const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(L, g_.n_ff_exp);
+                    unsigned long long ptr[Scratch::kHelpMaxExperts];
+                    int32_t gstart[Scratch::kHelpMaxExperts + 1];
+                    uint32_t vec_off[Scratch::kHelpMaxExperts], dn_off[Scratch::kHelpMaxExperts];
+                    int gu_t_of[Scratch::kHelpMaxExperts], d_t_of[Scratch::kHelpMaxExperts];
+                    size_t up_off_of[Scratch::kHelpMaxExperts];
+                    int32_t dst_h[Scratch::kHelpMaxRows], tok_h[Scratch::kHelpMaxRows];
+                    int ecur = 0;
+                    for (int g = 0; g < k_help; ++g) {
+                        const int i = help_idx[g];
+                        const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
+                        const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, L, g_.n_ff_exp);
+                        ptr[g] = (unsigned long long) (hsc->help_blobs + (size_t) g * stride_);
+                        gstart[g] = ecur;
+                        vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
+                        dn_off[g] = (uint32_t) lb.down_off;
+                        gu_t_of[g] = gt;
+                        d_t_of[g] = dt;
+                        up_off_of[g] = lb.up_off;
+                        for (int j = start[i]; j < start[i + 1]; ++j) {
+                            dst_h[ecur] = ecur;
+                            tok_h[ecur] = pd.tok[j];
+                            hsc->help_out_row_h[ecur] = pd.row[j];
+                            ++ecur;
+                        }
+                    }
+                    gstart[k_help] = ecur;
+                    int32_t gu_idx[Scratch::kHelpMaxExperts], d_idx[Scratch::kHelpMaxExperts];
+                    kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+                    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                    bool gdone[Scratch::kHelpMaxExperts] = {}, ddone[Scratch::kHelpMaxExperts] = {};
+                    for (int g0i = 0; g0i < k_help; ++g0i) {
+                        if (!gdone[g0i]) {
+                            const int t = gu_t_of[g0i], off = gpos;
+                            for (int g = g0i; g < k_help; ++g)
+                                if (!gdone[g] && gu_t_of[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
+                            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0i]};
+                        }
+                        if (!ddone[g0i]) {
+                            const int t = d_t_of[g0i], off = dpos;
+                            for (int g = g0i; g < k_help; ++g)
+                                if (!ddone[g] && d_t_of[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
+                            d_b[n_d++] = {t, off, dpos - off, 0};
+                        }
+                    }
+                    const int off_start = 2 * k_help, off_ng = off_start + k_help + 1;
+                    const int off_dst = off_ng + 1, off_tok = off_dst + ne_help;
+                    const int off_vec = off_tok + ne_help, off_dn = off_vec + k_help;
+                    const int off_gui = off_dn + k_help, off_di = off_gui + k_help;
+                    const int total_words = off_di + k_help;
+                    uint32_t* const hw = hsc->help_plan_h;
+                    std::memcpy(hw, ptr, (size_t) k_help * 8);
+                    std::memcpy(hw + off_start, gstart, (size_t) (k_help + 1) * 4);
+                    hw[off_ng] = (uint32_t) k_help;
+                    std::memcpy(hw + off_dst, dst_h, (size_t) ne_help * 4);
+                    std::memcpy(hw + off_tok, tok_h, (size_t) ne_help * 4);
+                    std::memcpy(hw + off_vec, vec_off, (size_t) k_help * 4);
+                    std::memcpy(hw + off_dn, dn_off, (size_t) k_help * 4);
+                    std::memcpy(hw + off_gui, gu_idx, (size_t) k_help * 4);
+                    std::memcpy(hw + off_di, d_idx, (size_t) k_help * 4);
+
+                    cudaSetDevice(hdev);
+                    cudaStream_t hst = hsc->help_stream;
+                    cudaMemcpyPeerAsync(hsc->help_x, hdev, xlat_ + (size_t) g0 * L, cur_dev,
+                                        (size_t) G * (size_t) L * sizeof(float), hst);
+                    for (int g = 0; g < k_help; ++g) {
+                        const int i = help_idx[g];
+                        cudaMemcpyAsync(hsc->help_blobs + (size_t) g * stride_, lk.host[i], el.blob_size(uniq[i]),
+                                        cudaMemcpyHostToDevice, hst);
+                        lk.peer[i] = (const uint8_t*) 1;   // sentinel: skip on CPU pool; output lands in ex_rows_
+                    }
+                    cudaMemcpyAsync(hsc->help_plan, hw, (size_t) total_words * 4, cudaMemcpyHostToDevice, hst);
+                    cudaMemcpyAsync(hsc->help_out_row, hsc->help_out_row_h, (size_t) ne_help * 4, cudaMemcpyHostToDevice, hst);
+                    auto* const hdp = (uint32_t*) hsc->help_plan;
+                    kernels::exl3_expert_grouped_v8(L, g_.n_ff_exp, (const unsigned long long*) hdp,
+                                                    (const int32_t*) (hdp + off_start), (const int32_t*) (hdp + off_ng),
+                                                    (const int32_t*) (hdp + off_dst), (const int32_t*) (hdp + off_tok),
+                                                    hdp + off_vec, hdp + off_dn, (const int32_t*) (hdp + off_gui),
+                                                    gu_b, n_gu, (const int32_t*) (hdp + off_di), d_b, n_d, ne_help,
+                                                    hsc->help_x, hsc->help_scr, hsc->help_rows, hst,
+                                                    g_.clamp_exp[(size_t) l]);
+                    kernels::scatter_rows_f32(hsc->help_rows, ex_rows_, hsc->help_out_row, ne_help, L, hst);
+                    cudaEventRecord(hsc->help_done, hst);
+                    hsc->help_in_flight = true;
+                    help_ev = hsc->help_done;
+                    cudaSetDevice(cur_dev);
+                    pd.cpu = false;
+                    for (int i = 0; i < nu; ++i)
+                        pd.cpu = pd.cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+                }
+            }
+        }
+    }
     // then the CPU's share: it takes longest, and the pool's workers run it while the card's share launches
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
     // an EXL3/STQ layer takes the rows' FP32 values directly (the grouped kernels quantise inside); the
@@ -811,7 +942,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     Put& put = *(Put*) put_host(sizeof(Put));
     int ne = 0;
     for (int r = 0; r < G * K; ++r)
-        put.rows[r] = (unsigned long long) (lk.dev[uidx[r]]       ? ex_rows_ + (size_t) r * L
+        put.rows[r] = (unsigned long long) ((lk.dev[uidx[r]] || (split_ && lk.peer[uidx[r]])) ? ex_rows_ + (size_t) r * L
                                               : lk.dropped[uidx[r]] ? tier_->zero_row()
                                                                     : d_rows_ + (size_t) r * L);
     if (exl3) {
@@ -844,6 +975,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
+    if (help_ev) cudaStreamWaitEvent(st, help_ev, 0);
     const float* const* rows =
         exl3 ? (const float* const*) rowptr_d_ : (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);

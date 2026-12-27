@@ -355,6 +355,74 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
+__global__ void dequant_q8_planes_to_f16_kernel(const int8_t* __restrict__ w, const __half* __restrict__ row_sc,
+                                                int row0, int nrows, int cols, __half* __restrict__ dst) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n8 = ((int64_t) nrows * cols) >> 3;
+    if (idx >= n8) return;
+    const int64_t elem = idx << 3;
+    const int r = (int) (elem / cols);
+    const int c = (int) (elem - (int64_t) r * cols);
+    const int nb = cols >> 5;
+    const float s = __half2float(row_sc[(size_t) (row0 + r) * nb + (c >> 5)]);
+    const int2 q = *reinterpret_cast<const int2*>(w + (size_t) (row0 + r) * cols + c);
+    const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
+    uint4 out;
+    __half2* h = reinterpret_cast<__half2*>(&out);
+    h[0] = __floats2half2_rn((float) qb[0] * s, (float) qb[1] * s);
+    h[1] = __floats2half2_rn((float) qb[2] * s, (float) qb[3] * s);
+    h[2] = __floats2half2_rn((float) qb[4] * s, (float) qb[5] * s);
+    h[3] = __floats2half2_rn((float) qb[6] * s, (float) qb[7] * s);
+    *reinterpret_cast<uint4*>(dst + elem) = out;
+}
+
+template <bool SWIGLU>
+__global__ void gated_to_f16_kernel(const float* __restrict__ g, const float* __restrict__ x,
+                                    __half* __restrict__ dst, int64_t total) {
+    const int64_t i2 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i = i2 << 1;
+    if (i + 1 >= total) {
+        if (i < total) {
+            const float gv = g[i], xv = x[i];
+            const float sig = 1.0f / (1.0f + __expf(-gv));
+            dst[i] = __float2half_rn(SWIGLU ? (gv * sig * xv) : (xv * sig));
+        }
+        return;
+    }
+    const float2 gv = *reinterpret_cast<const float2*>(g + i);
+    const float2 xv = *reinterpret_cast<const float2*>(x + i);
+    const float s0 = 1.0f / (1.0f + __expf(-gv.x));
+    const float s1 = 1.0f / (1.0f + __expf(-gv.y));
+    const float r0 = SWIGLU ? (gv.x * s0 * xv.x) : (xv.x * s0);
+    const float r1 = SWIGLU ? (gv.y * s1 * xv.y) : (xv.y * s1);
+    *reinterpret_cast<__half2*>(dst + i) = __floats2half2_rn(r0, r1);
+}
+
+void dequant_q8_planes_to_f16(const int8_t* w, const uint16_t* row_sc, int row0, int nrows, int cols,
+                              uint16_t* dst, void* stream) {
+    if (nrows <= 0 || cols <= 0) return;
+    const int64_t n8 = ((int64_t) nrows * cols) >> 3;
+    dequant_q8_planes_to_f16_kernel<<<(unsigned) ((n8 + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+        w, reinterpret_cast<const __half*>(row_sc), row0, nrows, cols, reinterpret_cast<__half*>(dst));
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void mul_sigmoid_to_f16(const float* g, const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    const int64_t n2 = (total + 1) >> 1;
+    gated_to_f16_kernel<false><<<(unsigned) ((n2 + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+        g, x, reinterpret_cast<__half*>(dst), total);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void swiglu_to_f16(const float* g, const float* u, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    const int64_t n2 = (total + 1) >> 1;
+    gated_to_f16_kernel<true><<<(unsigned) ((n2 + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+        g, u, reinterpret_cast<__half*>(dst), total);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream) {
     if (cols % 4) throw std::invalid_argument("f32_gemm_rows: cols");
     if (rows <= 0 || n_tok <= 0) return;

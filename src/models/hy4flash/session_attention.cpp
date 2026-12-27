@@ -62,6 +62,23 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+#if BASALT_CUDA_CC < 90
+        } else if (!win(R) && R <= arows_ && xq_xn_ && q8_f16_ok(wqa, E, g_.q_lora, R) && q8_f16_ok(wkv, E, rank + g_.rope_dim, R)) {
+            f32_to_f16(xn_, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) R * E, stream_);
+            xq_n_f16_ = true;
+            xq_n_q8p_ = false;
+            xq_n_type_ = -1;
+            auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
+            auto* wb = reinterpret_cast<uint16_t*>(mmq_xq_);
+            q8_f16_gemm_act(wqa, act, wb, q8_act_bytes_, qa_, E, g_.q_lora, R);
+            q8_f16_gemm_act(wkv, act, wb, q8_act_bytes_, kvraw_, E, rank + g_.rope_dim, R);
+            if (wgate && q8_f16_ok(wgate, E, H * g_.v_dim, R)) {
+                q8_f16_gemm_act(wgate, act, wb, q8_act_bytes_, gate_, E, H * g_.v_dim, R);
+                gate_done = true;
+            }
+            bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+            gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+#endif
         } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
             namespace q8 = basalt::prefill::q8;
             q8::quantize(xn_, R, E, E, xq_xn_, stream_);
@@ -225,6 +242,11 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
     if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
     const DevTensor* wout = T(l, "attn_output.weight");
+#if BASALT_CUDA_CC < 90
+    if (!win(R) && !diag(l) && R <= arows_ && q8_f16_ok(wout, H * g_.v_dim, E, R)) {
+        q8_f16_gemm_gated(wout, gate_, vout_, /*is_swiglu=*/false, attn_raw_, H * g_.v_dim, E, R);
+    } else
+#endif
     if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
         namespace q8 = basalt::prefill::q8;
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);

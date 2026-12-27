@@ -63,8 +63,32 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
 
 /// two E4M3 codes (one uint32_t, the low byte the lower half) times a packed FP16 scale as packed FP16.  E4M3 peaks at
 /// 448, so the product only needs the clamp when the scale itself is large.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+/// Bit-exact E4M3x2 -> packed FP16 on sm_80/sm_86 (avoids ~25-op software __nv_cvt_fp8x2_to_halfraw2 emulation).
+/// Handles all 254 finite E4M3 codes (normal, subnormal, +-0) with 0 bit mismatches.
+__device__ __forceinline__ __half2 e4m3x2_to_h2_raw_sm86(uint32_t codes) {
+    uint32_t u;
+    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(u) : "r"(codes));
+    const uint32_t sign = (u & 0x00800080u) << 8;
+    const uint32_t abs7 = u & 0x007f007fu;
+    const uint32_t norm = (abs7 << 7) + 0x20002000u;
+    const uint32_t sub_raw = (abs7 << 7) | 0x24002400u;
+    const __half2 sub_h = __hsub2(*reinterpret_cast<const __half2*>(&sub_raw),
+                                  __halves2half2(__ushort_as_half(0x2400u), __ushort_as_half(0x2400u)));
+    const uint32_t sub = *reinterpret_cast<const uint32_t*>(&sub_h);
+    const uint32_t sel = (((abs7 & 0x0078u) == 0) ? 0x0000ffffu : 0u) |
+                         (((abs7 & 0x00780000u) == 0) ? 0xffff0000u : 0u);
+    const uint32_t res = sign | ((sub & sel) | (norm & ~sel));
+    return *reinterpret_cast<const __half2*>(&res);
+}
+#endif
+
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    const __half2 h = __hmul2(e4m3x2_to_h2_raw_sm86(codes), scale);
+#else
     const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);
+#endif
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -72,7 +96,11 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) 
 /// 2^-14 keeps every code in FP16's normal range, a smaller one rounds through FP16 subnormals (which `e4m3x2_to_h2`
 /// with a scale already rounded to FP16 loses entirely), and 448 times a large scale saturates instead of overflowing.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2_f32scale(uint32_t codes, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    const float2 f = __half22float2(e4m3x2_to_h2_raw_sm86(codes));
+#else
     const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)));
+#endif
     const __half2 h = __float22half2_rn(make_float2(
         fminf(fmaxf(f.x * scale, -kFp16Max), kFp16Max), fminf(fmaxf(f.y * scale, -kFp16Max), kFp16Max)));
     return *reinterpret_cast<const uint32_t*>(&h);
