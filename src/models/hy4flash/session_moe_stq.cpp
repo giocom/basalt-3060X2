@@ -18,15 +18,17 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
 
     // the router's ids: the pinned copy arrives behind the ids event, else the stream is drained and they read back
     const double t0 = now_ms();
-    if (hid_pin_) {
-        cudaEventSynchronize(ids_done_);
-    } else {
-        hid_.resize(n_pairs);
-        cudaStreamSynchronize(st);
-        sc_->stage_at = 0;   // the stream has drained: what was staged is read
-        basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+    if (!tp_moe_) {
+        if (hid_pin_) {
+            cudaEventSynchronize(ids_done_);
+        } else {
+            hid_.resize(n_pairs);
+            cudaStreamSynchronize(st);
+            sc_->stage_at = 0;   // the stream has drained: what was staged is read
+            basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+        }
     }
-    const int32_t* const hids = hid_pin_ ? hid_pin_ : hid_.data();
+    const int32_t* const hids = tp_moe_ ? tp_moe_->hids : (hid_pin_ ? hid_pin_ : hid_.data());
     const double t1 = now_ms();
     t_pre_ms_ += t1 - t0;
 
@@ -56,12 +58,15 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     };
     // --gpu-mode peer: a chunk of 64 rows or more hands the second card its own resident experts plus a rate-balanced
     // share of the RAM ones; under that, the per-layer activation copy and the row returns cost more than they save
-    StqPeerPrefill* const sp = R >= 64 ? stq_peer_for(tl) : nullptr;
+    StqPeerPrefill* const sp = (!tp_moe_ && R >= 64) ? stq_peer_for(tl) : nullptr;
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
     double main_bytes = 0.0;
+    const bool tp_can_v8 = !tp_moe_ || (tp_moe_->x_f32_full != nullptr);
+    const float* const x_src_f32 = (tp_moe_ && tp_moe_->x_f32_full) ? tp_moe_->x_f32_full : xlat_;
     for (int e = 0; e < NE; ++e) {
         const int64_t ne = (int64_t) (by_off_[(size_t) e + 1] - by_off_[(size_t) e]);
         if (ne == 0) continue;
+        if (tp_moe_ && !tp_moe_->mask[e]) continue;
         ActiveExp ae;
         ae.e = e;
         ae.ne = ne;
@@ -72,7 +77,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                   " blob size does not match the STQ layout";
             return false;
         }
-        ae.src = tier_->locate(tl, e);
+        ae.src = tp_moe_ ? tp_moe_->src_tier->locate(tl, e) : tier_->locate(tl, e);
+        if (tp_moe_ && tp_moe_->is_guest) ae.src.dev = nullptr;
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -84,7 +90,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             }
             if (!ae.src.dev) main_bytes += (double) ae.ebytes;   // the card's link reads them from the pack
         }
-        if (ae.src.dev && ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        if (tp_can_v8 && ae.src.dev && ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
@@ -166,7 +172,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // experts' work. file_mu_ keeps the ring's thread off the reader and its buffers (in a pack of mixed layers it may be
     // copying the next one's experts); a return below first waits for the batch that is out, which writes the buffers.
     std::vector<ActiveExp> file_exps = split_file_experts(other);
-    const bool batch_staged = stq_batch_blobs_[0] && stq_v8_max_rows_ >= kStqFusedRows;
+    const bool batch_staged = tp_can_v8 && stq_batch_blobs_[0] && stq_v8_max_rows_ >= kStqFusedRows;
     if (batch_staged) {
         // Fix the order before either the file reads or the row map take their positions.
         const auto is_staged_small = [](const ActiveExp& ae) { return stq_staged_small(ae, kStqFusedRows); };
@@ -210,7 +216,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // Wait for the parity layer's map, token and v8-plan staging to have been read, before overwriting it. An event
     // this parity never recorded returns at once.
     cudaEventSynchronize(h_done_[buf]);
-    int32_t* const map_h = h_map_[buf] ? h_map_[buf] : (map_h_.resize(n_pairs), map_h_.data());
+    int32_t* const map_h = tp_moe_
+                               ? (std::fill_n(tp_moe_->h_map_pin, n_pairs, -1), tp_moe_->h_map_pin)
+                               : (h_map_[buf] ? h_map_[buf] : (map_h_.resize(n_pairs), map_h_.data()));
     int32_t* const tok_h = stq_tok_h_[buf];
     if (tok_h == nullptr) {
         err = "the STQ prompt's token staging is not open";
@@ -243,7 +251,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const float limit = g_.clamp_exp[(size_t) l];
     uint16_t* const x_f16 = (uint16_t*) xq1_;   // a launch's gathered rows, FP16
     uint16_t* const h_f16 = (uint16_t*) xq2_;   // the clamped SwiGLU's rows, FP16
-    if (stq_x_f16_ && (!other.empty() || !file_exps.empty() || !peer_list.empty()))
+    uint16_t* const x_src_f16 = tp_moe_ ? tp_moe_->x_f16_full : stq_x_f16_;
+    if (!tp_moe_ && stq_x_f16_ && (!other.empty() || !file_exps.empty() || !peer_list.empty()))
         f32_to_f16(xlat_, stq_x_f16_, (int64_t) R * L, st);
 
     // The second card starts on its experts before the card's phases queue, so its copies and products run beside
@@ -357,7 +366,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                                         (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
                                         pair_ident_ + ex[0].pos, tok_dev, dp + off_vec, dp + off_dn,
                                         (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                                        (const int32_t*) (dp + off_di), d_b, n_d, batch.rows, xlat_, gu_,
+                                        (const int32_t*) (dp + off_di), d_b, n_d, batch.rows, x_src_f32, gu_,
                                         pair_rows_, st, limit);
         plan_off = (plan_off + total_words + 1) & ~(size_t) 1;
         return true;
@@ -444,7 +453,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 blob_dev = B.blobs;
             }
             ++i;
-            if (ne <= kStqFusedRows) {   // fused over the compressed blob: no FP16 materialization for few rows
+            if (tp_can_v8 && ne <= kStqFusedRows) {   // fused over the compressed blob: no FP16 materialization for few rows
                 if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
                 const size_t pslot = (size_t) buf * (size_t) NE + (size_t) e;
                 StqFusedPlan& hp = h_stq_fused_plan_[pslot];
@@ -455,7 +464,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 StqFusedPlan* dp = stq_fused_plan_ + pslot;
                 cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
                 kernels::exl3_expert_grouped(ae.Lb, &dp->ptr, dp->start, &dp->ng, pair_ident_ + epos,
-                                             BT.tok + local_off, 1, ne, xlat_, stq_fused_scr_, pair_rows_, st, 1,
+                                             BT.tok + local_off, 1, ne, x_src_f32, stq_fused_scr_, pair_rows_, st, 1,
                                              limit);
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
@@ -477,7 +486,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                                     cudaMemcpyHostToDevice, st);
                     chunk_tok = BT.tok;
                 }
-                if (stq_x_f16_) gather_f16_to_f16(stq_x_f16_, chunk_tok, x_f16, nc, L, st);
+                if (x_src_f16) gather_f16_to_f16(x_src_f16, chunk_tok, x_f16, nc, L, st);
                 else gather_f32_to_f16(xlat_, chunk_tok, x_f16, nc, L, st);
                 if (!stq_lt_gemm_f16(stq_lt_, cur_dev, ref_dev, peer_dev, 2 * F, nc, L,
                                      (const uint16_t*) stq_dq_gu_[d], x_f16, (float*) stq_gu_, st)) {
@@ -527,12 +536,14 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     }
     const double tw1 = now_ms();
     t_peer_wait_ms_ += tw1 - tw0;
-    if (h_map_[buf])
-        cudaMemcpyAsync(pair_map_, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);
+    int32_t* const pm_dst = tp_moe_ ? tp_moe_->pair_map_dev : pair_map_;
+    if (tp_moe_ || h_map_[buf])
+        cudaMemcpyAsync(pm_dst, map_h, n_pairs * 4, cudaMemcpyHostToDevice, st);
     else
-        put_i32(pair_map_, map_h, n_pairs);
+        put_i32(pm_dst, map_h, n_pairs);
     cudaEventRecord(h_done_[buf], st);   // fences this parity's staging for the next layer of it
-    weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+    weighted_sum_tokens(pair_rows_, pm_dst, tp_moe_ ? tp_moe_->rw_dev : rw_, R, K, L,
+                        tp_moe_ ? tp_moe_->lat_out_full : lat_out_, st);
     t_moe_ms_ += now_ms() - t1;
     return true;
 }

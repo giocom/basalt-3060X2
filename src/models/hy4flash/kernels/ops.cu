@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 // src/models/hy4flash/kernels/ops.cu - the sigmoid gate, small products, the stream fill and the Engram apply of
 // Hy4-flash.
 #include "basalt/kernels/dp4a.hpp"
@@ -197,7 +198,10 @@ __global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     float acc = 0.f;
-    for (int k = 0; k < K; ++k) acc += w[t * K + k] * rows[(size_t) map[t * K + k] * n + i];
+    for (int k = 0; k < K; ++k) {
+        const int32_t m = map[t * K + k];
+        if (m >= 0) acc += w[t * K + k] * rows[(size_t) m * n + i];
+    }
     out[(size_t) t * n + i] = acc;
 }
 
@@ -357,23 +361,29 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
 
 __global__ void dequant_q8_planes_to_f16_kernel(const int8_t* __restrict__ w, const __half* __restrict__ row_sc,
                                                 int row0, int nrows, int cols, __half* __restrict__ dst) {
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t n8 = ((int64_t) nrows * cols) >> 3;
-    if (idx >= n8) return;
-    const int64_t elem = idx << 3;
-    const int r = (int) (elem / cols);
-    const int c = (int) (elem - (int64_t) r * cols);
+    const int r = (int) blockIdx.y;
+    const int c16 = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    const int cols16 = cols >> 4;
+    if (r >= nrows || c16 >= cols16) return;
+    const int c = c16 << 4;
     const int nb = cols >> 5;
-    const float s = __half2float(row_sc[(size_t) (row0 + r) * nb + (c >> 5)]);
-    const int2 q = *reinterpret_cast<const int2*>(w + (size_t) (row0 + r) * cols + c);
+    const float s = __half2float(row_sc[(size_t) (row0 + r) * nb + (c16 >> 1)]);
+    const int4 q = *reinterpret_cast<const int4*>(w + (size_t) (row0 + r) * cols + c);
     const int8_t* qb = reinterpret_cast<const int8_t*>(&q);
-    uint4 out;
-    __half2* h = reinterpret_cast<__half2*>(&out);
-    h[0] = __floats2half2_rn((float) qb[0] * s, (float) qb[1] * s);
-    h[1] = __floats2half2_rn((float) qb[2] * s, (float) qb[3] * s);
-    h[2] = __floats2half2_rn((float) qb[4] * s, (float) qb[5] * s);
-    h[3] = __floats2half2_rn((float) qb[6] * s, (float) qb[7] * s);
-    *reinterpret_cast<uint4*>(dst + elem) = out;
+    uint4 out0, out1;
+    __half2* h0 = reinterpret_cast<__half2*>(&out0);
+    __half2* h1 = reinterpret_cast<__half2*>(&out1);
+    h0[0] = __floats2half2_rn((float) qb[0] * s, (float) qb[1] * s);
+    h0[1] = __floats2half2_rn((float) qb[2] * s, (float) qb[3] * s);
+    h0[2] = __floats2half2_rn((float) qb[4] * s, (float) qb[5] * s);
+    h0[3] = __floats2half2_rn((float) qb[6] * s, (float) qb[7] * s);
+    h1[0] = __floats2half2_rn((float) qb[8] * s, (float) qb[9] * s);
+    h1[1] = __floats2half2_rn((float) qb[10] * s, (float) qb[11] * s);
+    h1[2] = __floats2half2_rn((float) qb[12] * s, (float) qb[13] * s);
+    h1[3] = __floats2half2_rn((float) qb[14] * s, (float) qb[15] * s);
+    __half* d = dst + (size_t) r * cols + c;
+    *reinterpret_cast<uint4*>(d) = out0;
+    *reinterpret_cast<uint4*>(d + 8) = out1;
 }
 
 template <bool SWIGLU>
@@ -401,8 +411,10 @@ __global__ void gated_to_f16_kernel(const float* __restrict__ g, const float* __
 void dequant_q8_planes_to_f16(const int8_t* w, const uint16_t* row_sc, int row0, int nrows, int cols,
                               uint16_t* dst, void* stream) {
     if (nrows <= 0 || cols <= 0) return;
-    const int64_t n8 = ((int64_t) nrows * cols) >> 3;
-    dequant_q8_planes_to_f16_kernel<<<(unsigned) ((n8 + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+    const int cols16 = cols >> 4;
+    const int tpb = cols16 < 256 ? cols16 : 256;
+    const dim3 grid((unsigned) ((cols16 + tpb - 1) / tpb), (unsigned) nrows);
+    dequant_q8_planes_to_f16_kernel<<<grid, (unsigned) tpb, 0, (cudaStream_t) stream>>>(
         w, reinterpret_cast<const __half*>(row_sc), row0, nrows, cols, reinterpret_cast<__half*>(dst));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -422,6 +434,71 @@ void swiglu_to_f16(const float* g, const float* u, uint16_t* dst, int64_t total,
         g, u, reinterpret_cast<__half*>(dst), total);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
+
+__global__ void dequant_q8_0_to_f16_kernel(const uint8_t* __restrict__ q8_0, __half* __restrict__ dst, int64_t n_blocks) {
+    // 8 threads per 32-element Q8_0 block (each thread converts 4 int8 values)
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t blk = tid >> 3;
+    if (blk >= n_blocks) return;
+    const int sub = (int) (tid & 7) * 4;
+    const uint8_t* bp = q8_0 + blk * 34;
+    uint16_t d_bits = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2 + sub);
+    __half2 h0 = __floats2half2_rn((float) qs[0] * d, (float) qs[1] * d);
+    __half2 h1 = __floats2half2_rn((float) qs[2] * d, (float) qs[3] * d);
+    uint2 out = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    *reinterpret_cast<uint2*>(dst + blk * 32 + sub) = out;
+}
+
+__global__ void pack_heads_f32_to_f16_kernel(const float* __restrict__ x, int x_head_stride, int x_tok_stride,
+                                             int H, int R, int k, __half* __restrict__ dst) {
+    const int c4 = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = (int) blockIdx.y;
+    const int h = (int) blockIdx.z;
+    const int k4 = k >> 2;
+    if (c4 >= k4 || t >= R || h >= H) return;
+    const float4 v = *reinterpret_cast<const float4*>(x + (size_t) t * x_tok_stride + (size_t) h * x_head_stride + (c4 << 2));
+    __half2 h0 = __floats2half2_rn(v.x, v.y);
+    __half2 h1 = __floats2half2_rn(v.z, v.w);
+    *reinterpret_cast<uint2*>(dst + ((size_t) h * R + t) * k + (c4 << 2)) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+__global__ void f32_to_bf16_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z, v.w);
+    dst[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+}
+
+void dequant_q8_0_to_f16(const void* q8_0, uint16_t* dst, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0) return;
+    const int64_t nthreads = n_blocks << 3;
+    dequant_q8_0_to_f16_kernel<<<(unsigned) ((nthreads + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(q8_0), reinterpret_cast<__half*>(dst), n_blocks);
+}
+
+void pack_heads_f32_to_f16(const float* x, int x_head_stride, int x_tok_stride, int H, int R, int k,
+                           uint16_t* dst, void* stream) {
+    if (H <= 0 || R <= 0 || k <= 0) return;
+    const int k4 = k >> 2;
+    const int tpb = k4 < 128 ? k4 : 128;
+    const dim3 grid((unsigned) ((k4 + tpb - 1) / tpb), (unsigned) R, (unsigned) H);
+    pack_heads_f32_to_f16_kernel<<<grid, (unsigned) tpb, 0, (cudaStream_t) stream>>>(
+        x, x_head_stride, x_tok_stride, H, R, k, reinterpret_cast<__half*>(dst));
+}
+
+void f32_to_bf16(const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    const int64_t n4 = total >> 2;
+    f32_to_bf16_vec4_kernel<<<(unsigned) ((n4 + 255) >> 8), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(x), reinterpret_cast<uint2*>(dst), n4);
+}
+
+
 
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream) {
     if (cols % 4) throw std::invalid_argument("f32_gemm_rows: cols");

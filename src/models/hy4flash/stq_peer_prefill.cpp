@@ -237,7 +237,8 @@ struct StqPeerPrefill::Impl {
             OnDevice od(from);
             if (cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can) {
                 const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) return true;
+                if (e == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); return true; }
+                if (e == cudaSuccess) return true;
             }
             cudaGetLastError();
             return false;

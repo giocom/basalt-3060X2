@@ -188,6 +188,21 @@ void Session::moe_router(int l, int R, int32_t* ids, float* weights, bool lossy)
         ra.prior = lossy_->route_prior();
     }
     const DevTensor* gate = T(l, "ffn_gate_inp.weight");
+#if BASALT_CUDA_CC < 90
+    if (!lossy && blas_ != nullptr && xq_xn_ != nullptr && R >= 128 && gate->type == 30 && (E & 3) == 0) {
+        cublasSetStream(blas_, stream_);
+        const float one = 1.0f, zero = 0.0f;
+        for (int r0 = 0; r0 < R; r0 += arows_) {
+            const int nb = std::min(arows_, R - r0);
+            f32_to_bf16(xn_ + (size_t) r0 * E, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) nb * E, stream_);
+            cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, g_.n_expert, nb, E, &one,
+                         gate->ptr, CUDA_R_16BF, E, xq_xn_, CUDA_R_16BF, E, &zero,
+                         rlog_ + (size_t) r0 * g_.n_expert, CUDA_R_32F, g_.n_expert,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        bk::router_select(rlog_, F(l, "exp_probs_b.bias"), R, ra, ids, weights, stream_);
+    } else
+#endif
     if (gate->type == 30)
         bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids, weights, stream_);
     else
@@ -217,14 +232,47 @@ void Session::moe_head(int l, int R, bool prompt) {
     const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
 #if BASALT_CUDA_CC < 90
     if (prompt && xq_xn_ && q8_f16_ok(wrd, E, L, R) && q8_f16_ok(wsg, E, g_.n_ff_exp, R) && q8_f16_ok(wsu, E, g_.n_ff_exp, R)) {
-        for (int r0 = 0; r0 < R; r0 += arows_) {
-            const int nb = std::min(arows_, R - r0);
-            f32_to_f16(xn_ + (size_t) r0 * E, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) nb * E, stream_);
-            auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
-            auto* wb = reinterpret_cast<uint16_t*>(mmq_xq_);
-            q8_f16_gemm_act(wrd, act, wb, q8_act_bytes_, xlat_ + (size_t) r0 * L, E, L, nb);
-            q8_f16_gemm_act(wsg, act, wb, q8_act_bytes_, sg + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
-            q8_f16_gemm_act(wsu, act, wb, q8_act_bytes_, su + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+        const size_t b_rd = ((size_t) L * E * 2 + 255u) & ~size_t(255);
+        const size_t b_sg = ((size_t) g_.n_ff_exp * E * 2 + 255u) & ~size_t(255);
+        const size_t b_su = b_sg;
+        if (b_rd + b_sg + b_su <= q8_act_bytes_) {
+            // Dequantize all 3 MoE-head matrices ONCE per layer (27 MiB <= 37.7 MiB), then stream xn_ chunks.
+            auto* p_rd = reinterpret_cast<uint16_t*>(mmq_xq_);
+            auto* p_sg = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + b_rd);
+            auto* p_su = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + b_rd + b_sg);
+            auto dq = [&](const DevTensor* w, int n_out, uint16_t* dst) {
+                const auto* wc = static_cast<const int8_t*>(w->ptr);
+                const auto* sc = w->q8_planes_scales ? w->q8_planes_scales : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * (size_t) E);
+                dequant_q8_planes_to_f16(wc, sc, 0, n_out, E, dst, stream_);
+            };
+            dq(wrd, L, p_rd);
+            dq(wsg, g_.n_ff_exp, p_sg);
+            dq(wsu, g_.n_ff_exp, p_su);
+            cublasSetStream(blas_, stream_);
+            const float one = 1.0f, zero = 0.0f;
+            auto run_one = [&](const uint16_t* wbuf, const uint16_t* act, float* y, int n_out, int nb) {
+                cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nb, E, &one,
+                             wbuf, CUDA_R_16F, E, act, CUDA_R_16F, E, &zero,
+                             y, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            };
+            for (int r0 = 0; r0 < R; r0 += arows_) {
+                const int nb = std::min(arows_, R - r0);
+                f32_to_f16(xn_ + (size_t) r0 * E, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) nb * E, stream_);
+                auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
+                run_one(p_rd, act, xlat_ + (size_t) r0 * L, L, nb);
+                run_one(p_sg, act, sg + (size_t) r0 * g_.n_ff_exp, g_.n_ff_exp, nb);
+                run_one(p_su, act, su + (size_t) r0 * g_.n_ff_exp, g_.n_ff_exp, nb);
+            }
+        } else {
+            for (int r0 = 0; r0 < R; r0 += arows_) {
+                const int nb = std::min(arows_, R - r0);
+                f32_to_f16(xn_ + (size_t) r0 * E, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) nb * E, stream_);
+                auto* act = reinterpret_cast<const uint16_t*>(xq_xn_);
+                auto* wb = reinterpret_cast<uint16_t*>(mmq_xq_);
+                q8_f16_gemm_act(wrd, act, wb, q8_act_bytes_, xlat_ + (size_t) r0 * L, E, L, nb);
+                q8_f16_gemm_act(wsg, act, wb, q8_act_bytes_, sg + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+                q8_f16_gemm_act(wsu, act, wb, q8_act_bytes_, su + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+            }
         }
     } else
 #endif

@@ -121,6 +121,13 @@ void dequant_q8_planes_to_f16(const int8_t* w, const uint16_t* row_sc, int row0,
 void mul_sigmoid_to_f16(const float* g, const float* x, uint16_t* dst, int64_t total, void* stream);
 /// Fused dst[i] = fp16(silu(g[i]) * u[i]).
 void swiglu_to_f16(const float* g, const float* u, uint16_t* dst, int64_t total, void* stream);
+/// Dequantize Q8_0 blocks (34 bytes per 32 values: fp16 scale + 32 int8) to contiguous FP16.
+void dequant_q8_0_to_f16(const void* q8_0, uint16_t* dst, int64_t n_blocks, void* stream);
+/// Pack [R, H, k] (strided by x_tok_stride / x_head_stride) FP32 into [H, R, k] contiguous FP16 for strided-batched cuBLAS.
+void pack_heads_f32_to_f16(const float* x, int x_head_stride, int x_tok_stride, int H, int R, int k,
+                           uint16_t* dst, void* stream);
+/// Convert FP32 to BF16.
+void f32_to_bf16(const float* x, uint16_t* dst, int64_t total, void* stream);
 
 // ---- the indexer of the sparse layers --------------------------------------------------------------------------------
 

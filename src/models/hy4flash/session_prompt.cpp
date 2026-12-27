@@ -8,7 +8,15 @@ namespace basalt::models::hy4flash {
 // beside them: first in what the tier left free, then in the slots beside the base arena (shrink: the base keeps its
 // experts). A long prompt routes to every expert anyway: the tier lends all its slots for the chunk buffers and the ring.
 // With a split the second card opens with the first's row count (forced_rows): the chunk must run on both cards whole.
-bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_rows) {
+namespace {
+bool split_tp_on(int total, bool has_stq) {
+    if (!has_stq || total < 256) return false;
+    if (const char* v = std::getenv("BASALT_HY4_TP_PREFILL")) return v[0] != '0';
+    return true;
+}
+}  // namespace
+
+bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_rows, uint64_t extra_vram) {
     const double to = now_ms();
     struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
     // Decode promotions must land before prompt staging calls tier_->locate(): until then, an evicted VRAM home
@@ -34,11 +42,12 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     const bool paging = basalt::platform::gpu_memory_pages();
     auto fits = [&](int R, bool with_ring = false, bool last = false) {
         uint64_t need = 0;
-        if (paging && !last) {
+        if ((paging || extra_vram > 0) && !last) {
             Bufs probe;
             std::string pe;
             make_bufs(probe, R, pe, &need, true);
             if (with_ring) need += expert_ring_bytes(ring_target_cap(R));
+            need += extra_vram;
         }
         return vram_fits(need, last);
     };
@@ -105,6 +114,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         std::string e;
         make_bufs(probe, want, e, &need, true);
         if (ringed) need += expert_ring_bytes(rcap);
+        need += extra_vram;
         if ((tier_->lend(need) && make_bufs(big_, want, e, nullptr, true)) ||
             (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e, nullptr, true))) {
             if (!ringed || ring_open(rcap, false) ||
@@ -178,20 +188,26 @@ bool Session::open_prompt_both(int total, std::string& err) {
     }
     const int first = avail[1] < avail[0] ? 1 : 0;
     const int second = 1 - first;
-    int cap = 0;
+    const bool tp_on = split_tp_on(total, m_.has_stq_layers());
+    const int open_total = tp_on ? std::min(8448, ((std::min(total, 16384) + 1) / 2 + 255) & ~63) : total;
+    const uint64_t tp_extra = tp_on ? ((512ull << 20) +
+                                       (uint64_t) std::min(total, 16384) *
+                                           ((uint64_t) g_.n_latent * 9ull + (uint64_t) g_.n_used * 8ull + 2048ull))
+                                    : 0ull;
+    int cap = tp_on ? open_total : 0;
     for (;;) {
         set_card(first);
-        if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+        if (!open_prompt(open_total, err, /*forced_rows=*/0, cap, tp_extra)) {
             set_card(0);
             return false;
         }
         const int chosen = rows_;
         set_card(second);
         std::string e2;
-        const bool ok = open_prompt(total, e2, chosen);
+        const bool ok = open_prompt(open_total, e2, chosen, 0, tp_extra);
         set_card(0);
         if (ok) {
-            open_stq_peers(rows_);
+            if (!tp_on) open_stq_peers(rows_);
             return true;
         }
         release_prompt();   // closes what either card opened
@@ -368,6 +384,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+    if (split_ && r.n_tokens >= 256 && stq_peers_.empty() && m_.diag_dump().empty() && !emb_rows_ &&
+        split_tp_on(std::max(r.total_tokens, r.n_tokens), m_.has_stq_layers())) {
+        if (!prefill_split_tp(r, err)) {
+            cudaStreamSynchronize(cs_[0].stream);
+            cudaStreamSynchronize(cs_[1].stream);
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+        }
+        cells_valid_ = (int64_t) hist_.size();
+        if (!r.more) release_prompt();
+        return {};
+    }
     struct NextDrain {
         Session* s;
         ~NextDrain() {
