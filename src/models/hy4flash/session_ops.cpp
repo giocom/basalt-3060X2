@@ -89,7 +89,7 @@ bool Session::q8_f16_ok(const DevTensor* w, int n_in, int n_out, int R) const {
 void Session::q8_f16_gemm_act(const DevTensor* w, const uint16_t* act_f16, uint16_t* w_buf, size_t w_buf_bytes,
                               float* y, int n_in, int n_out, int nb) {
     const auto* w_codes = static_cast<const int8_t*>(w->ptr);
-    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const auto* row_sc = w->q8_planes_scales ? w->q8_planes_scales : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * (size_t) n_in);
     const int raw_n = (int) (w_buf_bytes / ((size_t) n_in * sizeof(uint16_t)));
     const int max_n = (raw_n >= 128) ? (raw_n & ~127) : (raw_n & ~7);
     cublasSetStream(blas_, stream_);
@@ -105,7 +105,7 @@ void Session::q8_f16_gemm_act(const DevTensor* w, const uint16_t* act_f16, uint1
 
 void Session::q8_f16_gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
     const auto* w_codes = static_cast<const int8_t*>(w->ptr);
-    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const auto* row_sc = w->q8_planes_scales ? w->q8_planes_scales : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * (size_t) n_in);
     const size_t full_w_b = ((size_t) n_out * (size_t) n_in * sizeof(uint16_t) + 255u) & ~size_t(255);
     if (full_w_b + (size_t) 128 * (size_t) n_in * sizeof(uint16_t) <= q8_act_bytes_) {
         auto* w_buf = reinterpret_cast<uint16_t*>(mmq_xq_);
@@ -140,7 +140,7 @@ void Session::q8_f16_gemm(const DevTensor* w, const float* x, float* y, int n_in
 void Session::q8_f16_gemm_gated(const DevTensor* w, const float* g, const float* x, bool is_swiglu,
                                 float* y, int n_in, int n_out, int R) {
     const auto* w_codes = static_cast<const int8_t*>(w->ptr);
-    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const auto* row_sc = w->q8_planes_scales ? w->q8_planes_scales : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * (size_t) n_in);
     const size_t full_w_b = ((size_t) n_out * (size_t) n_in * sizeof(uint16_t) + 255u) & ~size_t(255);
     auto fill_act = [&](int r0, int nb, uint16_t* dst) {
         if (is_swiglu) swiglu_to_f16(g + (size_t) r0 * n_in, x + (size_t) r0 * n_in, dst, (int64_t) nb * n_in, stream_);
@@ -256,6 +256,30 @@ void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n
 // over the rows of the step; a window keeps the kernel that rounds like the other single-row products.
 void Session::heads_product(const DevTensor* w, const float* x, int x_head_stride, int x_tok_stride, int H, int rows, int k, int R, float* y) {
     namespace mmq = basalt::prefill::mmq;
+#if BASALT_CUDA_CC < 90
+    if (!win(R) && blas_ != nullptr && mmq_xq_ != nullptr && w && w->type == 8 && R >= 64 && (k & 31) == 0 && (rows & 3) == 0) {
+        const size_t w_b = ((size_t) H * (size_t) rows * (size_t) k * sizeof(uint16_t) + 255u) & ~size_t(255);
+        const size_t row_x_b = (size_t) H * (size_t) k * sizeof(uint16_t);
+        if (w_b + 64 * row_x_b <= q8_act_bytes_) {
+            auto* w_f16 = reinterpret_cast<uint16_t*>(mmq_xq_);
+            auto* x_f16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + w_b);
+            dequant_q8_0_to_f16(w->ptr, w_f16, ((int64_t) H * rows * k) >> 5, stream_);
+            const int max_r = (int) ((q8_act_bytes_ - w_b) / row_x_b);
+            cublasSetStream(blas_, stream_);
+            const float one = 1.0f, zero = 0.0f;
+            for (int r0 = 0; r0 < R; r0 += max_r) {
+                const int nb = std::min(max_r, R - r0);
+                pack_heads_f32_to_f16(x + (size_t) r0 * x_tok_stride, x_head_stride, x_tok_stride, H, nb, k, x_f16, stream_);
+                cublasGemmStridedBatchedEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, rows, nb, k, &one,
+                                           w_f16, CUDA_R_16F, k, (long long) rows * k,
+                                           x_f16, CUDA_R_16F, k, (long long) nb * k,
+                                           &zero, y + (size_t) r0 * H * rows, CUDA_R_32F, H * rows, (long long) rows,
+                                           H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
+            return;
+        }
+    }
+#endif
     if (!win(R) && R <= arows_ && mmq::built() && mmq::fits(w->type, rows)) {
         if (loaded_.insert({(int) w->type + 100 * card_, rows}).second) mmq::load(w->type, rows);
         // every head is an "expert" of the product with the R rows of the step: one quantisation and one launch for all heads

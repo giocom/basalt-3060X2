@@ -53,11 +53,13 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_gemm_lt.hpp"
 #include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
+#include <cublasLt.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -70,6 +72,7 @@
 #include <deque>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <string>
 #include <thread>
@@ -95,7 +98,25 @@ public:
     static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
-    bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
+    bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0, uint64_t extra_vram = 0);
+    bool prefill_split_tp(const model::PrefillRequest& r, std::string& err);
+    void tp_prepare_swa_tail(int l, int64_t pos0, int R0);
+    void tp_fill_sparse_kv_and_pools(int l, int64_t pos0, int R);
+    struct TpMoeCtx {
+        const int32_t* hids = nullptr;
+        const float* rw_dev = nullptr;
+        uint16_t* x_f16_full = nullptr;
+        const float* x_f32_full = nullptr;
+        float* lat_out_full = nullptr;
+        int32_t* pair_map_dev = nullptr;
+        int32_t* h_map_pin = nullptr;
+        core::ExpertTier* src_tier = nullptr;
+        bool is_guest = false;
+        const uint8_t* mask = nullptr;
+    };
+    const TpMoeCtx* tp_moe_ = nullptr;
+    bool tp_skip_idx_kv_ = false;
+    bool borrowed_ = false;
     bool open_prompt_both(int total, std::string& err);
     void release_prompt();
     void release_prompt_card();
@@ -264,8 +285,16 @@ private:
     // A decode row's products (a session's window, or a batch window of any rows) take the single-row kernels' arithmetic; a
     // prompt chunk of more rows takes MMQ. The class, not the count, picks it: a row's bits are the same in any window.
     bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty(); }
-    const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
-    const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
+    const std::unordered_map<std::string, DevTensor>* layer_override_ = nullptr;
+    int layer_override_l_ = -1;
+    const DevTensor* T(int l, const char* s) const {
+        if (layer_override_ && l == layer_override_l_) {
+            auto it = layer_override_->find(s);
+            if (it != layer_override_->end()) return &it->second;
+        }
+        return m_.tensor(l, s);
+    }
+    const float* F(int l, const char* s) const { return (const float*) T(l, s)->ptr; }
     MlaArgs mla_args(int heads, float base) const;
 
     // A batch window's segments while batch_forward runs (empty: the rows are this session's, at pos0..). The attention, the
@@ -644,9 +673,10 @@ private:
     cudaStream_t stq_dq_stream_ = nullptr;
     cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
+    uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
-    int64_t stq_v8_max_rows_ = 0;   // the largest Phase-1 batch rows whose scratch fits gu (adopt)
+    int64_t stq_v8_max_rows_ = 0;   // the largest grouped batch whose scratch fits gu
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -662,6 +692,7 @@ private:
     // the L2 read-ahead during a MoE layer's wait (read_ahead): its stream, the event it starts behind, the mark it stops at
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
+    cublasLtHandle_t stq_lt_ = nullptr;
     cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
@@ -720,6 +751,7 @@ private:
     struct CardState {
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
+        cublasLtHandle_t stq_lt = nullptr;
         cublasHandle_t blas = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
         uint64_t stq_stage_seq = 0, stq_dq_seq = 0;   // the staging and dequant ring slots' sequence counters
         std::shared_ptr<Scratch> sc;

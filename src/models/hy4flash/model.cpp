@@ -126,6 +126,16 @@ const DevTensor* Hy4Model::tensor(const std::string& name) const {
     return it == dev_.end() ? nullptr : &it->second;
 }
 
+std::vector<std::pair<std::string, const DevTensor*>> Hy4Model::layer_tensors(int layer) const {
+    const std::string pfx = "blk." + std::to_string(layer) + ".";
+    std::vector<std::pair<std::string, const DevTensor*>> out;
+    for (const auto& [k, v] : dev_) {
+        if (k.size() > pfx.size() && k.compare(0, pfx.size(), pfx) == 0)
+            out.emplace_back(k.substr(pfx.size()), &v);
+    }
+    return out;
+}
+
 bool Hy4Model::embedding_row(int32_t token, float* out) const {
     const int n_embd = geo().n_embd;
     if (token < 0 || (int64_t) token >= geo().n_vocab || n_embd <= 0) return false;

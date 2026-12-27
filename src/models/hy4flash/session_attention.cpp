@@ -274,29 +274,31 @@ void Session::indexer(int l, int64_t pos0, int R, bool selecting, const std::vec
     a.cell_rope = rope_on_ ? rope_dev_ : nullptr;   // [vision]
     a.sec_h = kMropeH;
     a.sec_w = kMropeW;
-    gemm_n(T(l, "indexer.attn_k.weight"), ik_, D, R);
-    bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
-    gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
-    gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
-    // each segment's rows into its ring of the last positions, at cell pos % kRawRing (one wrap at most), and the pooled keys
-    // of the groups whose last position is among them; a prompt step's rows kSwaStep at a time (the ring's room)
-    each_seg(pos0, R, [&](const Seg& sg) {
-        Session& c = *sg.s;
-        for (int k0 = 0; k0 < sg.rows; k0 += kSwaStep) {
-            const int rows = std::min(kSwaStep, sg.rows - k0);
-            const int64_t s0 = (sg.pos0 + k0) % kRawRing;
-            const int n1 = (int) std::min<int64_t>(rows, kRawRing - s0);
-            const size_t at = (size_t) (sg.row0 + k0) * D;
-            for (auto [src, dst] : {std::pair<const float*, float*>{ivt_ + at, c.ival_[(size_t) l]}, {igt_ + at, c.igate_[(size_t) l]}}) {
-                cudaMemcpyAsync(dst + (size_t) s0 * D, src, (size_t) n1 * D * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (n1 < rows) cudaMemcpyAsync(dst, src + (size_t) n1 * D, (size_t) (rows - n1) * D * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (!tp_skip_idx_kv_) {
+        gemm_n(T(l, "indexer.attn_k.weight"), ik_, D, R);
+        bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
+        gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
+        gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
+        // each segment's rows into its ring of the last positions, at cell pos % kRawRing (one wrap at most), and the pooled keys
+        // of the groups whose last position is among them; a prompt step's rows kSwaStep at a time (the ring's room)
+        each_seg(pos0, R, [&](const Seg& sg) {
+            Session& c = *sg.s;
+            for (int k0 = 0; k0 < sg.rows; k0 += kSwaStep) {
+                const int rows = std::min(kSwaStep, sg.rows - k0);
+                const int64_t s0 = (sg.pos0 + k0) % kRawRing;
+                const int n1 = (int) std::min<int64_t>(rows, kRawRing - s0);
+                const size_t at = (size_t) (sg.row0 + k0) * D;
+                for (auto [src, dst] : {std::pair<const float*, float*>{ivt_ + at, c.ival_[(size_t) l]}, {igt_ + at, c.igate_[(size_t) l]}}) {
+                    cudaMemcpyAsync(dst + (size_t) s0 * D, src, (size_t) n1 * D * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (n1 < rows) cudaMemcpyAsync(dst, src + (size_t) n1 * D, (size_t) (rows - n1) * D * 4, cudaMemcpyDeviceToDevice, stream_);
+                }
+                const int64_t p0 = sg.pos0 + k0, last = p0 + rows - 1;
+                const int64_t g0 = p0 >= 3 ? (p0 - 3 + P - 1) / P : 0, g1 = last >= 3 ? (last - 3) / P : -1;
+                if (g1 >= g0) idx_pool(c.ival_[(size_t) l], c.igate_[(size_t) l], F(l, "indexer_compressor_ape.weight"), F(l, "indexer_compressor_norm.weight"),
+                                       a, kRawRing, (int) (g0 * P), (int) (g1 - g0 + 1), c.ipool_[(size_t) l], stream_);
             }
-            const int64_t p0 = sg.pos0 + k0, last = p0 + rows - 1;
-            const int64_t g0 = p0 >= 3 ? (p0 - 3 + P - 1) / P : 0, g1 = last >= 3 ? (last - 3) / P : -1;
-            if (g1 >= g0) idx_pool(c.ival_[(size_t) l], c.igate_[(size_t) l], F(l, "indexer_compressor_ape.weight"), F(l, "indexer_compressor_norm.weight"),
-                                   a, kRawRing, (int) (g0 * P), (int) (g1 - g0 + 1), c.ipool_[(size_t) l], stream_);
-        }
-    });
+        });
+    }
     if (!selecting) return;
     const int keep = g_.idx_top_k / P - (g_.idx_select_tail ? 1 : 0);
     gemm(T(l, "indexer.attn_q_b.weight"), qan_, iq_, g_.q_lora, a.heads * D, R);
@@ -323,6 +325,59 @@ void Session::indexer(int l, int64_t pos0, int R, bool selecting, const std::vec
             idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
         }
     });
+}
+
+
+// Token-parallel SWA pre-sync: fills cache_[l] with the last min(R0, window) KV rows of Half 0 so Card 1 can attend
+// to Half 0's tail immediately in parallel with Card 0.
+void Session::tp_prepare_swa_tail(int l, int64_t pos0, int R0) {
+    const int w = std::min(R0, g_.window);
+    if (w <= 0) return;
+    const int H = g_.heads[(size_t) l];
+    const int E = g_.n_embd, rank = g_.kv_lora;
+    MlaArgs a = mla_args(H, g_.rope_base_swa);
+    a.row = m_.cache_format();
+    const int ring = swa_ring();
+    const float* kvn = F(l, "attn_kv_a_norm.weight");
+    uint8_t* cache = cache_[(size_t) l];
+    const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
+    const int tail_start = R0 - w;
+    for (int off = 0; off < w; off += arows_) {
+        const int nb = std::min(arows_, w - off);
+        const float* x_src = xn_ + (size_t) (tail_start + off) * E;
+        gemm(wkv, x_src, kvraw_, E, rank + g_.rope_dim, nb);
+        const int p0 = (int) (pos0 + tail_start + off);
+        if (f32()) mla_prepare(q_, qabs_, kvraw_, kvn, a, p0, nb, ring, qcur_, (float*) cache, stream_);
+        else mla_prepare(q_, qabs_, kvraw_, kvn, a, p0, nb, ring, qcur_, (uint16_t*) cache, stream_);
+    }
+}
+
+// Token-parallel sparse pre-sync: fills cache_[l] and ipool_[l] for Half 0 [pos0, pos0+R) so Card 1 can attend over
+// the full causal prefix [0, pos0+R) in parallel with Card 0.
+void Session::tp_fill_sparse_kv_and_pools(int l, int64_t pos0, int R) {
+    const int H = g_.heads[(size_t) l];
+    const int E = g_.n_embd, rank = g_.kv_lora;
+    MlaArgs a = mla_args(H, g_.rope_base);
+    a.row = m_.cache_format();
+    const bool packed = kv_packed(a.row);
+    const float* kvn = F(l, "attn_kv_a_norm.weight");
+    uint8_t* cache = cache_[(size_t) l];
+    const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
+    float* xn0 = xn_;
+    const std::vector<int> empty_pools;
+    std::string ignore;
+    for (int off = 0; off < R; off += arows_) {
+        const int nb = std::min(arows_, R - off);
+        xn_ = xn0 + (size_t) off * E;
+        quant_n(nb);
+        gemm_n(wkv, kvraw_, rank + g_.rope_dim, nb);
+        const int p0 = (int) (pos0 + off);
+        if (packed) mla_prepare(q_, qabs_, kvraw_, kvn, a, p0, nb, 0, qcur_, cache, stream_);
+        else if (f32()) mla_prepare(q_, qabs_, kvraw_, kvn, a, p0, nb, 0, qcur_, (float*) cache, stream_);
+        else mla_prepare(q_, qabs_, kvraw_, kvn, a, p0, nb, 0, qcur_, (uint16_t*) cache, stream_);
+        indexer(l, pos0 + off, nb, /*selecting=*/false, empty_pools, ignore);
+    }
+    xn_ = xn0;
 }
 
 }  // namespace basalt::models::hy4flash

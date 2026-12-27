@@ -8,7 +8,15 @@ namespace basalt::models::hy4flash {
 // beside them: first in what the tier left free, then in the slots beside the base arena (shrink: the base keeps its
 // experts). A long prompt routes to every expert anyway: the tier lends all its slots for the chunk buffers and the ring.
 // With a split the second card opens with the first's row count (forced_rows): the chunk must run on both cards whole.
-bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_rows) {
+namespace {
+bool split_tp_on(int total, bool has_stq) {
+    if (!has_stq || total < 256) return false;
+    if (const char* v = std::getenv("BASALT_HY4_TP_PREFILL")) return v[0] != '0';
+    return true;
+}
+}  // namespace
+
+bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_rows, uint64_t extra_vram) {
     const double to = now_ms();
     struct L2 { double t; ~L2() { basalt::log::info("basalt hy4flash", "open_prompt %.0f ms", now_ms() - t); } } l2{to};
     // Decode promotions must land before prompt staging calls tier_->locate(): until then, an evicted VRAM home
@@ -34,11 +42,12 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     const bool paging = basalt::platform::gpu_memory_pages();
     auto fits = [&](int R, bool with_ring = false, bool last = false) {
         uint64_t need = 0;
-        if (paging && !last) {
+        if ((paging || extra_vram > 0) && !last) {
             Bufs probe;
             std::string pe;
             make_bufs(probe, R, pe, &need, true);
             if (with_ring) need += expert_ring_bytes(ring_target_cap(R));
+            need += extra_vram;
         }
         return vram_fits(need, last);
     };
@@ -67,13 +76,16 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
     }
     lent_ = true;
+    const bool all_stq = all_card_layers_exl3();
     int want = kMaxWindow;
     if (total < kRingRows) {
         want = std::max(kMaxWindow, total);
     } else {
         // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
         // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
-        const int cap = m_.context() > 262144 ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
+        // STQ/EXL3 layers do not use the NVFP4 moe-down launch, so keep the 16k/32k ladder even when
+        // --max-context exceeds 262,144 (bounded partial-lend below falls back cleanly when VRAM is tight).
+        const int cap = (!all_stq && m_.context() > 262144) ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
         while (want < total && want < cap) want *= 2;
         want = std::min(want, cap);
     }
@@ -82,7 +94,6 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     // When every expert is already on the main card and the prompt reads them zero-copy (MMQ without read-past padding,
     // or STQ which never uses the uniform-stride ring), keep the expert tier intact and skip the ring: zero D2D copies,
     // zero lending, and zero post-prompt restore.
-    const bool all_stq = all_card_layers_exl3();
     if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
@@ -103,6 +114,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         std::string e;
         make_bufs(probe, want, e, &need, true);
         if (ringed) need += expert_ring_bytes(rcap);
+        need += extra_vram;
         if ((tier_->lend(need) && make_bufs(big_, want, e, nullptr, true)) ||
             (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e, nullptr, true))) {
             if (!ringed || ring_open(rcap, false) ||
@@ -176,20 +188,26 @@ bool Session::open_prompt_both(int total, std::string& err) {
     }
     const int first = avail[1] < avail[0] ? 1 : 0;
     const int second = 1 - first;
-    int cap = 0;
+    const bool tp_on = split_tp_on(total, m_.has_stq_layers());
+    const int open_total = tp_on ? std::min(8448, ((std::min(total, 16384) + 1) / 2 + 255) & ~63) : total;
+    const uint64_t tp_extra = tp_on ? ((512ull << 20) +
+                                       (uint64_t) std::min(total, 16384) *
+                                           ((uint64_t) g_.n_latent * 9ull + (uint64_t) g_.n_used * 8ull + 2048ull))
+                                    : 0ull;
+    int cap = tp_on ? open_total : 0;
     for (;;) {
         set_card(first);
-        if (!open_prompt(total, err, /*forced_rows=*/0, cap)) {
+        if (!open_prompt(open_total, err, /*forced_rows=*/0, cap, tp_extra)) {
             set_card(0);
             return false;
         }
         const int chosen = rows_;
         set_card(second);
         std::string e2;
-        const bool ok = open_prompt(total, e2, chosen);
+        const bool ok = open_prompt(open_total, e2, chosen, 0, tp_extra);
         set_card(0);
         if (ok) {
-            open_stq_peers(rows_);
+            if (!tp_on) open_stq_peers(rows_);
             return true;
         }
         release_prompt();   // closes what either card opened
@@ -276,6 +294,7 @@ void Session::open_stq_peers(int rows) {
         dims.max_rows = (int64_t) rows * g_.n_used;
         dims.max_blob_bytes = max_blob;
         dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
+        dims.tune = !m_.flags().reproducible;
         auto sp = std::make_unique<StqPeerPrefill>();
         std::string pe;
         if (!sp->open(dims, pe)) {
@@ -365,6 +384,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+    if (split_ && r.n_tokens >= 256 && stq_peers_.empty() && m_.diag_dump().empty() && !emb_rows_ &&
+        split_tp_on(std::max(r.total_tokens, r.n_tokens), m_.has_stq_layers())) {
+        if (!prefill_split_tp(r, err)) {
+            cudaStreamSynchronize(cs_[0].stream);
+            cudaStreamSynchronize(cs_[1].stream);
+            return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
+        }
+        cells_valid_ = (int64_t) hist_.size();
+        if (!r.more) release_prompt();
+        return {};
+    }
     struct NextDrain {
         Session* s;
         ~NextDrain() {

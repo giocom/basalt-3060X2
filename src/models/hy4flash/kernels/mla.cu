@@ -574,6 +574,8 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
         if (j0 + kMmaCells < n) fetch(j0 + kMmaCells);
 
         {
+            const int row = rg * 16 + (lane >> 2);
+            const int col = cp * 8 + (lane & 3) * 2;
             float cf[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kk = 0; kk < 9; ++kk) {
@@ -585,8 +587,6 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                 mma16816h(cf, ah0, b[0], b[1]);
                 mma16816h(cf, ah1, b[2], b[3]);
             }
-            const int row = rg * 16 + (lane >> 2);
-            const int col = cp * 8 + (lane & 3) * 2;
             sp[(kh * M + row) * 32 + col] = cf[0];
             sp[(kh * M + row) * 32 + col + 1] = cf[1];
             sp[(kh * M + row + 8) * 32 + col] = cf[2];
@@ -604,8 +604,12 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float nm = fmaxf(m[hh], mx);
             const auto exponential = [](float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                return __expf(x);
+#else
                 if constexpr (kFp8Wide) return __expf(x);
                 return expf(x);
+#endif
             };
             const float alpha = exponential(m[hh] - nm);
             const float p = valid ? exponential(sc - nm) : 0.f;
@@ -630,7 +634,7 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                 acc[j][2] *= a1; acc[j][3] *= a1;
             }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-            if constexpr (std::is_same_v<C, uint8_t>) {
+            if constexpr (std::is_same_v<C, uint8_t> || std::is_same_v<C, uint16_t>) {
             uint32_t pv16[8][2] = {};
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
