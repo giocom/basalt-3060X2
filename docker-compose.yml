@@ -130,6 +130,7 @@ services:
         is_glm = "glm" in m.lower()
         is_mistral5 = "mistral5" in m.lower() or "nemochonk" in m.lower()
         is_muse = "muse" in m.lower() or "glimmer" in m.lower()
+        is_hy4 = "hy4" in m.lower()
 
         if kv_cache and kv_cache not in ("auto", "default") and not is_glm:
             mdl["kv"] = kv_cache
@@ -157,7 +158,7 @@ services:
                     eng["expert-profile"] = "/data/.cache/basalt/mistral5-29x512.prof"
         elif is_qwen4:
             eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
-        if (is_qwen_fn or is_qwen4 or is_deepseek) and ple_io in ("ram", "direct"):
+        if (is_qwen_fn or is_qwen4 or is_deepseek or is_hy4) and ple_io in ("ram", "direct"):
             eng["ple-io"] = ple_io
         if (is_qwen_fn or is_qwen4 or is_qwen_27b) and kv_res > 0:
             eng["kv-resident"] = kv_res
