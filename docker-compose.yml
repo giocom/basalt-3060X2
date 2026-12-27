@@ -44,6 +44,9 @@ services:
       - DRAFT_EXPERTS=${DRAFT_EXPERTS:-}
       - VISION=${VISION:-ON}
       - PLE_IO=${PLE_IO:-}
+      - EXPERT_PROFILE=${EXPERT_PROFILE:-}
+      - ROUTE_PRIOR=${ROUTE_PRIOR:-}
+      - ROUTE_TAIL_SKIP=${ROUTE_TAIL_SKIP:-}
       - HANJA_FILTER=${HANJA_FILTER:-OFF}
       - HANJA_PENALTY=${HANJA_PENALTY:-5.0}
       - REFUSAL=${REFUSAL:-OFF}
@@ -88,6 +91,9 @@ services:
         draft_experts = env_clean("DRAFT_EXPERTS", "")
         vision_raw = env_clean("VISION", "ON").upper()
         ple_io = env_clean("PLE_IO", "").lower()
+        expert_profile = env_clean("EXPERT_PROFILE", "")
+        route_prior = env_clean("ROUTE_PRIOR", "")
+        route_tail_skip = env_clean("ROUTE_TAIL_SKIP", "")
         hanja_raw = env_clean("HANJA_FILTER", "OFF").upper()
         hanja_pen = env_clean("HANJA_PENALTY", "5.0") or "5.0"
         refusal_raw = env_clean("REFUSAL", "OFF").upper()
@@ -160,6 +166,18 @@ services:
             eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
         if (is_qwen_fn or is_qwen4 or is_deepseek or is_hy4) and ple_io in ("ram", "direct"):
             eng["ple-io"] = ple_io
+        if expert_profile:
+            eng["expert-profile"] = expert_profile
+        elif is_hy4 and "4.1" in m.lower() and os.path.exists("/opt/basalt/data/profiles/hy41flash-42x512.prof"):
+            eng["expert-profile"] = "/opt/basalt/data/profiles/hy41flash-42x512.prof"
+        if route_prior != "":
+            eng["route-prior"] = float(route_prior)
+        else:
+            eng.pop("route-prior", None)
+        if route_tail_skip != "":
+            eng["route-tail-skip"] = int(route_tail_skip)
+        else:
+            eng.pop("route-tail-skip", None)
         if (is_qwen_fn or is_qwen4 or is_qwen_27b) and kv_res > 0:
             eng["kv-resident"] = kv_res
         else:
@@ -239,7 +257,7 @@ services:
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={eng.get("pool-workers", "auto")} "
             f"max-context={max_len} kv={mdl.get("kv", "default")} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
-            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} stq-prompt={stq_prompt_str}",
+            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} profile={eng.get('expert-profile', 'auto')} rprior={eng.get('route-prior', 'off')} rskip={eng.get('route-tail-skip', 'off')} stq-prompt={stq_prompt_str}",
             flush=True,
         )
         '

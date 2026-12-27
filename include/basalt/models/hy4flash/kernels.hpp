@@ -114,6 +114,13 @@ void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, v
 /// Fused silu(g[r][c]) * u[r][c] quantized directly into prefill::q8's activation planes [rows][cols]
 /// (bitwise identical to unscaled swiglu_scaled followed by prefill::q8::quantize; cols a multiple of 64).
 void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream);
+/// Dequantize rows [row0, row0 + nrows) of row-major Q8_0 planes (int8 codes + row-major fp16 per-32 scales) to FP16.
+void dequant_q8_planes_to_f16(const int8_t* w, const uint16_t* row_sc, int row0, int nrows, int cols,
+                              uint16_t* dst, void* stream);
+/// Fused dst[i] = fp16(x[i] * sigmoid(g[i])).
+void mul_sigmoid_to_f16(const float* g, const float* x, uint16_t* dst, int64_t total, void* stream);
+/// Fused dst[i] = fp16(silu(g[i]) * u[i]).
+void swiglu_to_f16(const float* g, const float* u, uint16_t* dst, int64_t total, void* stream);
 
 // ---- the indexer of the sparse layers --------------------------------------------------------------------------------
 

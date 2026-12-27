@@ -594,6 +594,7 @@ __global__ void __launch_bounds__(128, 2) gemm_q8_sm86_kernel(const Sm86Q8Args p
     }
 
     const bool add = (p.epi == (int) Epilogue::Add);
+    const bool bf16 = (p.epi == (int) Epilogue::StoreBF16);
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
         const int tm0 = t0 + wm * 32 + mt * 16 + group;
@@ -602,15 +603,29 @@ __global__ void __launch_bounds__(128, 2) gemm_q8_sm86_kernel(const Sm86Q8Args p
         for (int nt = 0; nt < 4; ++nt) {
             const int rn = r0 + wn * 32 + nt * 8 + 2 * tig;
             if (rn >= sg.rows) continue;
-            if (tm0 < p.ntok) {
-                float* o = sg.dst + (size_t) tm0 * sg.ld_dst + rn;
-                if (add) { o[0] += acc[mt][nt][0]; o[1] += acc[mt][nt][1]; }
-                else     { o[0]  = acc[mt][nt][0]; o[1]  = acc[mt][nt][1]; }
-            }
-            if (tm1 < p.ntok) {
-                float* o = sg.dst + (size_t) tm1 * sg.ld_dst + rn;
-                if (add) { o[0] += acc[mt][nt][2]; o[1] += acc[mt][nt][3]; }
-                else     { o[0]  = acc[mt][nt][2]; o[1]  = acc[mt][nt][3]; }
+            if (bf16) {
+                __nv_bfloat16* bdst = reinterpret_cast<__nv_bfloat16*>(sg.dst);
+                if (tm0 < p.ntok) {
+                    __nv_bfloat16* o = bdst + (size_t) tm0 * sg.ld_dst + rn;
+                    o[0] = __float2bfloat16_rn(acc[mt][nt][0]);
+                    o[1] = __float2bfloat16_rn(acc[mt][nt][1]);
+                }
+                if (tm1 < p.ntok) {
+                    __nv_bfloat16* o = bdst + (size_t) tm1 * sg.ld_dst + rn;
+                    o[0] = __float2bfloat16_rn(acc[mt][nt][2]);
+                    o[1] = __float2bfloat16_rn(acc[mt][nt][3]);
+                }
+            } else {
+                if (tm0 < p.ntok) {
+                    float* o = sg.dst + (size_t) tm0 * sg.ld_dst + rn;
+                    if (add) { o[0] += acc[mt][nt][0]; o[1] += acc[mt][nt][1]; }
+                    else     { o[0]  = acc[mt][nt][0]; o[1]  = acc[mt][nt][1]; }
+                }
+                if (tm1 < p.ntok) {
+                    float* o = sg.dst + (size_t) tm1 * sg.ld_dst + rn;
+                    if (add) { o[0] += acc[mt][nt][2]; o[1] += acc[mt][nt][3]; }
+                    else     { o[0]  = acc[mt][nt][2]; o[1]  = acc[mt][nt][3]; }
+                }
             }
         }
     }
@@ -885,7 +900,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
-            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 || s.ld_dst % 2 != 0 ||
+            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 || s.ld_dst % 2 != 0 ||
             s.ld_dst < s.rows) {
             basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
                                (long long) w_cols, (long long) s.ld_dst);

@@ -79,6 +79,104 @@ uint16_t* Session::q8_sc_get(const DevTensor* w, int n_in, int n_out) {
     return dst;
 }
 
+#if BASALT_CUDA_CC < 90
+bool Session::q8_f16_ok(const DevTensor* w, int n_in, int n_out, int R) const {
+    return blas_ != nullptr && w && w->q8_planes && mmq_xq_ && R >= 128 &&
+           (n_in & 31) == 0 && (n_out & 7) == 0 &&
+           q8_act_bytes_ >= (size_t) 256 * (size_t) n_in * sizeof(uint16_t);
+}
+
+void Session::q8_f16_gemm_act(const DevTensor* w, const uint16_t* act_f16, uint16_t* w_buf, size_t w_buf_bytes,
+                              float* y, int n_in, int n_out, int nb) {
+    const auto* w_codes = static_cast<const int8_t*>(w->ptr);
+    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const int raw_n = (int) (w_buf_bytes / ((size_t) n_in * sizeof(uint16_t)));
+    const int max_n = (raw_n >= 128) ? (raw_n & ~127) : (raw_n & ~7);
+    cublasSetStream(blas_, stream_);
+    const float one = 1.0f, zero = 0.0f;
+    for (int n0 = 0; n0 < n_out; n0 += max_n) {
+        const int bn = std::min(max_n, n_out - n0);
+        dequant_q8_planes_to_f16(w_codes, row_sc, n0, bn, n_in, w_buf, stream_);
+        cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, bn, nb, n_in, &one,
+                     w_buf, CUDA_R_16F, n_in, act_f16, CUDA_R_16F, n_in, &zero,
+                     y + n0, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+}
+
+void Session::q8_f16_gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
+    const auto* w_codes = static_cast<const int8_t*>(w->ptr);
+    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const size_t full_w_b = ((size_t) n_out * (size_t) n_in * sizeof(uint16_t) + 255u) & ~size_t(255);
+    if (full_w_b + (size_t) 128 * (size_t) n_in * sizeof(uint16_t) <= q8_act_bytes_) {
+        auto* w_buf = reinterpret_cast<uint16_t*>(mmq_xq_);
+        auto* act_buf = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + full_w_b);
+        const int raw_r = (int) ((q8_act_bytes_ - full_w_b) / ((size_t) n_in * sizeof(uint16_t)));
+        const int max_r = (raw_r >= 128) ? (raw_r & ~127) : (raw_r & ~7);
+        dequant_q8_planes_to_f16(w_codes, row_sc, 0, n_out, n_in, w_buf, stream_);
+        cublasSetStream(blas_, stream_);
+        const float one = 1.0f, zero = 0.0f;
+        for (int r0 = 0; r0 < R; r0 += max_r) {
+            const int nb = std::min(max_r, R - r0);
+            f32_to_f16(x + (size_t) r0 * n_in, act_buf, (int64_t) nb * n_in, stream_);
+            cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nb, n_in, &one,
+                         w_buf, CUDA_R_16F, n_in, act_buf, CUDA_R_16F, n_in, &zero,
+                         y + (size_t) r0 * n_out, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        return;
+    }
+    const size_t act_cap = (q8_act_bytes_ / 2) & ~size_t(255);
+    const int raw_r = (int) (act_cap / ((size_t) n_in * sizeof(uint16_t)));
+    const int max_r = (raw_r >= 128) ? (raw_r & ~127) : (raw_r & ~7);
+    auto* act_buf = reinterpret_cast<uint16_t*>(mmq_xq_);
+    auto* w_buf = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + act_cap);
+    const size_t w_cap = q8_act_bytes_ - act_cap;
+    for (int r0 = 0; r0 < R; r0 += max_r) {
+        const int nb = std::min(max_r, R - r0);
+        f32_to_f16(x + (size_t) r0 * n_in, act_buf, (int64_t) nb * n_in, stream_);
+        q8_f16_gemm_act(w, act_buf, w_buf, w_cap, y + (size_t) r0 * n_out, n_in, n_out, nb);
+    }
+}
+
+void Session::q8_f16_gemm_gated(const DevTensor* w, const float* g, const float* x, bool is_swiglu,
+                                float* y, int n_in, int n_out, int R) {
+    const auto* w_codes = static_cast<const int8_t*>(w->ptr);
+    const auto* row_sc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * n_in);
+    const size_t full_w_b = ((size_t) n_out * (size_t) n_in * sizeof(uint16_t) + 255u) & ~size_t(255);
+    auto fill_act = [&](int r0, int nb, uint16_t* dst) {
+        if (is_swiglu) swiglu_to_f16(g + (size_t) r0 * n_in, x + (size_t) r0 * n_in, dst, (int64_t) nb * n_in, stream_);
+        else mul_sigmoid_to_f16(g + (size_t) r0 * n_in, x + (size_t) r0 * n_in, dst, (int64_t) nb * n_in, stream_);
+    };
+    if (full_w_b + (size_t) 128 * (size_t) n_in * sizeof(uint16_t) <= q8_act_bytes_) {
+        auto* w_buf = reinterpret_cast<uint16_t*>(mmq_xq_);
+        auto* act_buf = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + full_w_b);
+        const int raw_r = (int) ((q8_act_bytes_ - full_w_b) / ((size_t) n_in * sizeof(uint16_t)));
+        const int max_r = (raw_r >= 128) ? (raw_r & ~127) : (raw_r & ~7);
+        dequant_q8_planes_to_f16(w_codes, row_sc, 0, n_out, n_in, w_buf, stream_);
+        cublasSetStream(blas_, stream_);
+        const float one = 1.0f, zero = 0.0f;
+        for (int r0 = 0; r0 < R; r0 += max_r) {
+            const int nb = std::min(max_r, R - r0);
+            fill_act(r0, nb, act_buf);
+            cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, nb, n_in, &one,
+                         w_buf, CUDA_R_16F, n_in, act_buf, CUDA_R_16F, n_in, &zero,
+                         y + (size_t) r0 * n_out, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        return;
+    }
+    const size_t act_cap = (q8_act_bytes_ / 2) & ~size_t(255);
+    const int raw_r = (int) (act_cap / ((size_t) n_in * sizeof(uint16_t)));
+    const int max_r = (raw_r >= 128) ? (raw_r & ~127) : (raw_r & ~7);
+    auto* act_buf = reinterpret_cast<uint16_t*>(mmq_xq_);
+    auto* w_buf = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(mmq_xq_) + act_cap);
+    const size_t w_cap = q8_act_bytes_ - act_cap;
+    for (int r0 = 0; r0 < R; r0 += max_r) {
+        const int nb = std::min(max_r, R - r0);
+        fill_act(r0, nb, act_buf);
+        q8_f16_gemm_act(w, act_buf, w_buf, w_cap, y + (size_t) r0 * n_out, n_in, n_out, nb);
+    }
+}
+#endif
+
 void Session::q8p_mmvq(const DevTensor* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols) {
     if (w->q8_planes_total > 0) {
         bk::Q80Segments seg{};
@@ -106,6 +204,12 @@ void Session::q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* 
 void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
+#if BASALT_CUDA_CC < 90
+    if (!win(R) && q8_f16_ok(w, n_in, n_out, R)) {
+        q8_f16_gemm(w, x, y, n_in, n_out, R);
+        return;
+    }
+#endif
     if (!win(R) && q8_ok(w, n_in, n_out, R)) {
         const int max_r = q8_max_rows(n_in);
         uint16_t* sc_t = q8_sc_get(w, n_in, n_out);
@@ -204,6 +308,7 @@ void Session::gemm_mmq_q8(const DevTensor* w, const void* xq, float* y, int n_in
 void Session::quant_n(int R) {
     xq_n_type_ = -1;
     xq_n_q8p_ = false;
+    xq_n_f16_ = false;
     if (win(R)) bk::native_quantize_q8_1(xn_, xq_n_, g_.n_embd, R, stream_);
 }
 
@@ -211,6 +316,19 @@ void Session::gemm_n(const DevTensor* w, float* y, int n_out, int R) {
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
     if (!win(R)) {
+#if BASALT_CUDA_CC < 90
+        if (R <= arows_ && xq_xn_ && q8_f16_ok(w, g_.n_embd, n_out, R)) {
+            if (!xq_n_f16_) {
+                f32_to_f16(xn_, reinterpret_cast<uint16_t*>(xq_xn_), (int64_t) R * g_.n_embd, stream_);
+                xq_n_f16_ = true;
+                xq_n_q8p_ = false;
+                xq_n_type_ = -1;
+            }
+            q8_f16_gemm_act(w, reinterpret_cast<const uint16_t*>(xq_xn_),
+                            reinterpret_cast<uint16_t*>(mmq_xq_), q8_act_bytes_, y, g_.n_embd, n_out, R);
+            return;
+        }
+#endif
         if (R <= arows_ && xq_xn_ && q8_ok(w, g_.n_embd, n_out, R)) {
             if (!xq_n_q8p_) {
                 q8::quantize(xn_, R, g_.n_embd, g_.n_embd, xq_xn_, stream_);

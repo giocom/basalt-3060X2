@@ -166,8 +166,8 @@ struct StqPeerPrefill::Impl {
         }
         int peer_major = 0;
         if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) != cudaSuccess ||
-            peer_major < 12) {
-            err = "hy4flash: stq peer prefill: peer card requires sm_120+ (hy4flash ops kernels)";
+            peer_major < 8) {
+            err = "hy4flash: stq peer prefill: peer card requires sm_80+ (hy4flash ops kernels)";
             return false;
         }
         size_t free_b = 0, total_b = 0;

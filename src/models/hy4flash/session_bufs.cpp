@@ -60,19 +60,23 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         }
     }
     // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows
-    const size_t stride = m_.expert_stride();
+    [[maybe_unused]] const size_t stride = m_.expert_stride();
     for (Scratch::Staged& b : sc.stage) {
+#if BASALT_CUDA_CC >= 90
         b.blobs = (uint8_t*) alloc(stride * kStageExperts + expert_past(), ok);
         if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+#endif
         b.tok = (int32_t*) alloc((size_t) kLaunchRows * 4, ok);
         b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
         b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
         b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
     }
+#if BASALT_CUDA_CC >= 90
     const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : 0;
     const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : 0;
     sc.xq1 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
     sc.xq2 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
+#endif
     sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
     sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
     sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
@@ -94,13 +98,15 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     // scratch and plans, the gate/up GEMM's intermediate, and the stream and events that overlap dequant with GEMMs
     if (m_.has_stq_layers()) {
         const int64_t L = g_.n_latent, F = g_.n_ff_exp;
+#if BASALT_CUDA_CC >= 90
         for (int i = 0; i < 2; ++i) {
             sc.stq_dq_gu[i] = alloc((size_t) 2 * F * L * 2, ok);
             sc.stq_dq_dn[i] = alloc((size_t) L * F * 2, ok);
         }
         sc.stq_gu = alloc((size_t) kStqChunkRows * 2 * F * 4, ok);
-        sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
         for (uint8_t*& b : sc.stq_stage_dev) b = (uint8_t*) alloc(stride, ok);   // one expert's blob per slot
+#endif
+        sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
         const size_t fpin = sizeof(StqFusedPlan) * (size_t) 2 * g_.n_expert;
         sc.stq_fused_plan = (StqFusedPlan*) alloc(fpin, ok);
         if (ok && cudaHostAlloc((void**) &sc.h_stq_fused_plan, fpin, cudaHostAllocPortable) == cudaSuccess)
@@ -110,6 +116,25 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         for (int i = 0; ok && i < 2; ++i)
             ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (ok && m_.cards() == 2 && m_.has_stq_layers()) {
+        const int64_t L = g_.n_latent, F = g_.n_ff_exp;
+        sc.help_blobs = (uint8_t*) alloc(stride * Scratch::kHelpMaxExperts, ok);
+        sc.help_x = f((int64_t) m_.batch_rows() * L);
+        sc.help_rows = f((int64_t) Scratch::kHelpMaxRows * L);
+        sc.help_scr = alloc(bk::exl3_expert_scratch_bytes(Scratch::kHelpMaxRows, L, F), ok);
+        sc.help_plan = alloc((size_t) kMaxV8Words * sizeof(uint32_t), ok);
+        sc.help_out_row = (int32_t*) alloc((size_t) Scratch::kHelpMaxRows * sizeof(int32_t), ok);
+        if (ok && cudaHostAlloc((void**) &sc.help_plan_h, (size_t) kMaxV8Words * sizeof(uint32_t),
+                                cudaHostAllocPortable) == cudaSuccess)
+            sc.pinned.push_back(sc.help_plan_h);
+        else ok = false;
+        if (ok && cudaHostAlloc((void**) &sc.help_out_row_h, (size_t) Scratch::kHelpMaxRows * sizeof(int32_t),
+                                cudaHostAllocPortable) == cudaSuccess)
+            sc.pinned.push_back(sc.help_out_row_h);
+        else ok = false;
+        if (ok && cudaStreamCreateWithFlags(&sc.help_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        if (ok && cudaEventCreateWithFlags(&sc.help_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
     alloc_to_ = &bufs_;
     pin_to_ = &pinned_;
@@ -150,7 +175,7 @@ void Session::adopt(Scratch& sc) {
 
 // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
 // adds up the device bytes they would take (each rounded up to the driver's 2 MiB pages, an upper bound).
-bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
+bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count, bool for_prompt) {
     const int64_t E = g_.n_embd;
     bool ok = true;
     static float counted[4];   // a stand-in address the count mode hands out (nothing reads it)
@@ -315,7 +340,11 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim)),
         R > kMaxWindow ? basalt::prefill::q8::act_bytes(A, max_q8_in) : (size_t) 0});
     const size_t xq_xn_b = R > kMaxWindow
-                               ? std::max(basalt::prefill::mmq::q8_bytes(A, E), basalt::prefill::q8::act_bytes(A, E))
+                               ? std::max({basalt::prefill::mmq::q8_bytes(A, E), basalt::prefill::q8::act_bytes(A, E),
+#if BASALT_CUDA_CC < 90
+                                           (size_t) A * (size_t) E * sizeof(uint16_t),
+#endif
+                                           (size_t) 0})
                                : (size_t) 0;
     auto sc_al = [](int64_t rows_m, int64_t cols_m) -> size_t {
         return cols_m >= 64 && rows_m >= 2 ? ((basalt::prefill::q8::scale_plane_bytes(rows_m, cols_m) + 255u) & ~size_t(255)) : 0;
@@ -337,6 +366,31 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
         if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
         if (stq_prompt) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
+#if BASALT_CUDA_CC < 90
+        if (for_prompt) {
+            const size_t p_stride = m_.expert_stride();
+            const size_t sb_b = p_stride * kStageExperts + expert_past();
+            for (int i = 0; i < 2; ++i) f((int64_t) ((sb_b + 3) / 4));
+            const bool card_all_stq = all_card_layers_exl3();
+            const size_t xq1_b = card_all_stq ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2
+                                              : std::max(basalt::prefill::mmq::q8_bytes(kLaunchRows, g_.n_latent),
+                                                         m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : (size_t) 0);
+            const size_t xq2_b = card_all_stq ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2
+                                              : std::max(basalt::prefill::mmq::q8_bytes(kLaunchRows, g_.n_ff_exp),
+                                                         m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : (size_t) 0);
+            f((int64_t) ((xq1_b + 3) / 4));
+            f((int64_t) ((xq2_b + 3) / 4));
+            if (m_.has_stq_layers()) {
+                const int64_t L = g_.n_latent, F = g_.n_ff_exp;
+                for (int i = 0; i < 2; ++i) {
+                    f((int64_t) (((size_t) 2 * F * L * 2 + 3) / 4));
+                    f((int64_t) (((size_t) L * F * 2 + 3) / 4));
+                    f((int64_t) ((p_stride + 3) / 4));
+                }
+                f((int64_t) (((size_t) kStqChunkRows * 2 * F * 4 + 3) / 4));
+            }
+        }
+#endif
         b = Bufs();
         return true;
     }
@@ -382,13 +436,49 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.stq_x_f16 = (uint16_t*) q;
         }
         const int64_t n_pairs = (int64_t) R * g_.n_used;
-        const int64_t v8_words = std::max<int64_t>(kMaxV8Words, (int64_t) 8 * g_.n_expert + 32);
+        const int64_t v8_words = std::max<int64_t>(kMaxV8Words, (int64_t) 10 * g_.n_expert + 256);
+        if (ok && !b.hid_pin) b.hid_pin = (int32_t*) pin(n_pairs);
         for (int i = 0; ok && i < 2; ++i) {
+            if (!b.h_map[i]) b.h_map[i] = (int32_t*) pin(n_pairs);
             b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
             b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
         }
         b.stq_v8_max_rows = stq_v8_max;
     }
+#if BASALT_CUDA_CC < 90
+    if (ok && for_prompt) {
+        auto mdev = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) { ok = false; return nullptr; }
+            b.dev.push_back(p);
+            return p;
+        };
+        const size_t p_stride = m_.expert_stride();
+        const size_t sb_b = p_stride * kStageExperts + expert_past();
+        for (int i = 0; i < 2; ++i) {
+            b.stage_blobs[i] = (uint8_t*) mdev(sb_b);
+            if (ok) cudaMemset(b.stage_blobs[i] + p_stride * kStageExperts, 0, expert_past());
+        }
+        const bool card_all_stq = all_card_layers_exl3();
+        const size_t xq1_b = card_all_stq ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2
+                                          : std::max(basalt::prefill::mmq::q8_bytes(kLaunchRows, g_.n_latent),
+                                                     m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : (size_t) 0);
+        const size_t xq2_b = card_all_stq ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2
+                                          : std::max(basalt::prefill::mmq::q8_bytes(kLaunchRows, g_.n_ff_exp),
+                                                     m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : (size_t) 0);
+        b.xq1 = mdev(xq1_b);
+        b.xq2 = mdev(xq2_b);
+        if (m_.has_stq_layers()) {
+            const int64_t L = g_.n_latent, F = g_.n_ff_exp;
+            for (int i = 0; i < 2; ++i) {
+                b.stq_dq_gu[i] = mdev((size_t) 2 * F * L * 2);
+                b.stq_dq_dn[i] = mdev((size_t) L * F * 2);
+                b.stq_stage_dev[i] = (uint8_t*) mdev(p_stride);
+            }
+            b.stq_gu = mdev((size_t) kStqChunkRows * 2 * F * 4);
+        }
+    }
+#endif
     if (!ok) {
         b.release();
         cudaGetLastError();   // a smaller try must not find this failed allocation as the last error of its first launch
@@ -450,6 +540,18 @@ void Session::use(const Bufs& b) {
     }
     xq_n_type_ = -1;
     xq_n_q8p_ = false;
+    xq_n_f16_ = false;
+#if BASALT_CUDA_CC < 90
+    for (int i = 0; i < 2; ++i) {
+        stage_[i].blobs = b.stage_blobs[i];
+        stq_dq_gu_[i] = (uint16_t*) b.stq_dq_gu[i];
+        stq_dq_dn_[i] = (uint16_t*) b.stq_dq_dn[i];
+        stq_stage_[i].blobs = b.stq_stage_dev[i];
+    }
+    xq1_ = b.xq1;
+    xq2_ = b.xq2;
+    stq_gu_ = b.stq_gu;
+#endif
     h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
     d_eraw_ = b.d_eraw; d_e_ = b.d_e; d_evalid_ = b.d_evalid;
 }

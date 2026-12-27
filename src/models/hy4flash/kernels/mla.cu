@@ -408,6 +408,13 @@ using basalt::kernels::mma_f16::e4m3x2_to_h2;
 using basalt::kernels::mma_f16::ldsm4;
 using basalt::kernels::mma_f16::ldsm4t;
 using basalt::kernels::mma_f16::mma16816h;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void mma16816_f16(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
 
 // Eight values of a cell's row (chunk ch of 72) as raw words, and the same as eight fp16 values. fp16 rows: the eight values. FP8
 // rows: chunks below 64 are eight E4M3 codes then their group's scale, the rest eight BF16 rope values; a code times its
@@ -622,6 +629,29 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                 acc[j][0] *= a0; acc[j][1] *= a0;
                 acc[j][2] *= a1; acc[j][3] *= a1;
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+            if constexpr (std::is_same_v<C, uint8_t>) {
+            uint32_t pv16[8][2] = {};
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t ah[4];
+                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 + (id >> 1) * 8);
+                    mma16816_f16(pv16[2 * jj], ah, b[0], b[1]);
+                    mma16816_f16(pv16[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pv16[j][0]));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pv16[j][1]));
+                acc[j][0] += f0.x; acc[j][1] += f0.y;
+                acc[j][2] += f1.x; acc[j][3] += f1.y;
+            }
+            } else {
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
                 uint32_t ah[4];
@@ -634,6 +664,21 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                     mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
                 }
             }
+            }
+#else
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t ah[4];
+                ldsm4(ah, ph + (rg * 16 + (id & 1) * 8 + r8) * kPLd + s2 * 16 + (id >> 1) * 8);
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    uint32_t b[4];
+                    ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 + (id >> 1) * 8);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
+                }
+            }
+#endif
         }
     }
     __syncthreads();

@@ -26,7 +26,11 @@ constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of o
 constexpr int kFp4MinRows = 256;                // shortest prompt chunk routed to 2-term FP4 MoE
 constexpr int kSwaStep = 256;                  // a ring's rows written, then read, at a time: a prompt step's in pieces (the rings' room)
 constexpr int kRawRing = kSwaStep + 16;        // the indexer's rows of the last positions (a multiple of the pool size)
+#if BASALT_CUDA_CC < 90
+constexpr uint64_t kModuleRoom = 224ull << 20; // single-arch sm_86 build: modules + graphs take ~180-210 MiB (vs 512 MiB multi-arch)
+#else
 constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still to load when the tier opens (512 MiB)
+#endif
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
 constexpr int kMaxUsed = 16;                   // routed experts of a row at most (checked at the session's start)
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
@@ -112,6 +116,14 @@ struct Bufs {
     void* fp4_sort_scr = nullptr;
     float *fp4_gsx = nullptr, *fp4_gsh = nullptr;
     unsigned long long *fp4_blobs[2] = {nullptr, nullptr}, *h_fp4_blobs[2] = {nullptr, nullptr};
+#if BASALT_CUDA_CC < 90
+    // Prompt-only staging & STQ dequant workspaces moved out of permanent Scratch so decode reclaims ~270 MiB/card.
+    uint8_t* stage_blobs[2] = {nullptr, nullptr};
+    void *xq1 = nullptr, *xq2 = nullptr;
+    void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
+    void* stq_gu = nullptr;
+    uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
+#endif
     void release() {
         for (void* p : dev) cudaFree(p);
         for (void* p : host) cudaFreeHost(p);
@@ -152,6 +164,19 @@ struct Scratch {
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
     cudaStream_t stq_dq_stream = nullptr;
     cudaEvent_t stq_dq_done[2] = {nullptr, nullptr}, stq_dq_free[2] = {nullptr, nullptr};
+    // --gpu-mode split dual-PCIe decode assist: while the active card fetches its own RAM misses and the CPU pool runs,
+    // the idle card streams up to kHelpMaxExperts cold RAM misses over its own independent PCIe link and P2P-scatters rows.
+    static constexpr int kHelpMaxExperts = 6;
+    static constexpr int kHelpMaxRows = 6 * kBatchRows;
+    uint8_t* help_blobs = nullptr;
+    float *help_x = nullptr, *help_rows = nullptr;
+    void *help_scr = nullptr, *help_plan = nullptr;
+    int32_t* help_out_row = nullptr;
+    uint32_t* help_plan_h = nullptr;
+    int32_t* help_out_row_h = nullptr;
+    cudaStream_t help_stream = nullptr;
+    cudaEvent_t help_done = nullptr;
+    bool help_in_flight = false;
     struct Staged {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;
@@ -169,6 +194,11 @@ struct Scratch {
             if (stq_dq_free[i]) cudaEventDestroy(stq_dq_free[i]);
         }
         if (stq_dq_stream) cudaStreamDestroy(stq_dq_stream);
+        if (help_done) {
+            if (help_in_flight) cudaEventSynchronize(help_done);
+            cudaEventDestroy(help_done);
+        }
+        if (help_stream) cudaStreamDestroy(help_stream);
         dec.release();
         wide.release();
         for (void* p : dev) cudaFree(p);

@@ -37,7 +37,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         if (paging && !last) {
             Bufs probe;
             std::string pe;
-            make_bufs(probe, R, pe, &need);
+            make_bufs(probe, R, pe, &need, true);
             if (with_ring) need += expert_ring_bytes(ring_target_cap(R));
         }
         return vram_fits(need, last);
@@ -51,7 +51,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         // the RAM experts many times over PCIe.
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1) tier_->shrink();
-            if (fits(want) && make_bufs(big_, want, e)) {
+            if (fits(want) && make_bufs(big_, want, e, nullptr, true)) {
                 use(big_);
                 lent_ = false;
                 return true;
@@ -59,7 +59,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
         if (!tier_->partial_lend()) {
             for (int R = floor_R ? want : want / 2; R >= (floor_R ? want : std::min(want, 2 * kMaxWindow)); R /= 2)
-                if (fits(R) && make_bufs(big_, R, e)) {
+                if (fits(R) && make_bufs(big_, R, e, nullptr, true)) {
                     use(big_);
                     lent_ = false;
                     return true;
@@ -86,7 +86,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
-            if (fits(R) && make_bufs(big_, R, e)) {
+            if (fits(R) && make_bufs(big_, R, e, nullptr, true)) {
                 use(big_);
                 lent_ = false;
                 return true;
@@ -101,10 +101,10 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         Bufs probe;
         uint64_t need = 0;
         std::string e;
-        make_bufs(probe, want, e, &need);
+        make_bufs(probe, want, e, &need, true);
         if (ringed) need += expert_ring_bytes(rcap);
-        if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
-            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
+        if ((tier_->lend(need) && make_bufs(big_, want, e, nullptr, true)) ||
+            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e, nullptr, true))) {
             if (!ringed || ring_open(rcap, false) ||
                 (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
                 use(big_);
@@ -120,7 +120,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     if (ringed && want >= min_ring_chunk) {
         for (int R = want; R >= min_ring_chunk; R /= 2) {
             std::string e;
-            if (!fits(R, /*with_ring=*/true) || !make_bufs(big_, R, e)) continue;
+            if (!fits(R, /*with_ring=*/true) || !make_bufs(big_, R, e, nullptr, true)) continue;
             if (ring_open(ring_target_cap(R), false)) {
                 use(big_);
                 return true;
@@ -135,7 +135,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             err = "no free device memory for " + std::to_string(R) + " rows";
             continue;
         }
-        if (make_bufs(big_, R, err)) {
+        if (make_bufs(big_, R, err, nullptr, true)) {
             use(big_);
             if (paging && R < want)
                 basalt::log::info("basalt hy4flash", "prompt chunks of %d rows: the card has no room for %d", R, want);
@@ -188,7 +188,10 @@ bool Session::open_prompt_both(int total, std::string& err) {
         std::string e2;
         const bool ok = open_prompt(total, e2, chosen);
         set_card(0);
-        if (ok) return true;
+        if (ok) {
+            open_stq_peers(rows_);
+            return true;
+        }
         release_prompt();   // closes what either card opened
         if (chosen <= kMaxWindow) {
             err = e2.empty() ? ("card " + std::to_string(second) + " cannot take the " + std::to_string(chosen) +
@@ -202,8 +205,12 @@ bool Session::open_prompt_both(int total, std::string& err) {
 
 // The second card that computes tier layer `tl`'s peer experts in --gpu-mode peer, or null without one.
 StqPeerPrefill* Session::stq_peer_for(int tl) const {
-    if (split_ || stq_peers_.empty() || !tier_) return nullptr;
+    if (stq_peers_.empty() || !tier_) return nullptr;
     if (tl < 0 || tl >= tier_n_c_) return nullptr;
+    if (split_) {
+        if ((size_t) card_ >= stq_peers_.size()) return nullptr;
+        return stq_peers_[(size_t) card_].get();
+    }
     const int idx = tier_->peer_card_index(tl);
     if (idx < 0 || (size_t) idx >= stq_peers_.size()) return nullptr;
     return stq_peers_[(size_t) idx].get();
@@ -213,12 +220,51 @@ StqPeerPrefill* Session::stq_peer_for(int tl) const {
 // for one layer's routed experts -- the chunk's activations, the dequant and output rings, and the fused plan's
 // staging. A peer that cannot be opened (no VRAM beside its reserve, an older card) is left to the main card.
 void Session::open_stq_peers(int rows) {
-    if (!m_.has_stq_layers() || split_ || rows < 64 || !tier_ || !tier_->peer() || !stq_peers_.empty()) return;
+    if (!m_.has_stq_layers() || rows < 64 || !stq_peers_.empty()) return;
     uint64_t max_blob = 0;
     for (const ExpertLayer& e : m_.pack().experts) {
         if (!e.present || !layer_is_exl3(e)) continue;
         for (int i = 0; i < g_.n_expert; ++i) max_blob = std::max<uint64_t>(max_blob, e.blob_size(i));
     }
+    if (split_) {
+        // In --gpu-mode split, card 1 sits idle while card 0 runs layers [0, cut_) and card 0 sits idle while card 1
+        // runs [cut_, n_layers). Open a bidirectional StqPeerPrefill worker on each card so both GPUs and both PCIe
+        // links compute each MoE layer's RAM experts simultaneously.
+        stq_peers_.resize(2);
+        for (int main_c = 0; main_c < 2; ++main_c) {
+            const int peer_c = 1 - main_c;
+            set_card(peer_c);
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < (400ull << 20) &&
+                tier_ && tier_->partial_lend()) {
+                const uint64_t want_lend = (400ull << 20) - free_b;
+                if (tier_->lend(want_lend)) lent_ = true;
+            }
+            StqPeerPrefill::Dims dims;
+            dims.main_device = m_.card_device(main_c);
+            dims.peer_device = m_.card_device(peer_c);
+            dims.n_embd = g_.n_latent;
+            dims.n_ff = g_.n_ff_exp;
+            dims.max_tokens = rows;
+            dims.max_rows = (int64_t) rows * g_.n_used;
+            dims.max_blob_bytes = max_blob;
+            dims.peer_reserve_bytes = 64ull << 20;
+            auto sp = std::make_unique<StqPeerPrefill>();
+            std::string pe;
+            if (!sp->open(dims, pe)) {
+                basalt::log::warn("basalt hy4flash",
+                                  "split STQ peer prefill unavailable on helper card %d for card %d (%s)",
+                                  dims.peer_device, dims.main_device, pe.c_str());
+                continue;
+            }
+            stq_peers_[(size_t) main_c] = std::move(sp);
+            basalt::log::info("basalt hy4flash", "split STQ peer prefill: card %d assists card %d (%d rows)",
+                              dims.peer_device, dims.main_device, rows);
+        }
+        set_card(0);
+        return;
+    }
+    if (!tier_ || !tier_->peer()) return;
     stq_peers_.resize(tier_->peers().size());
     for (size_t c = 0; c < tier_->peers().size(); ++c) {
         StqPeerPrefill::Dims dims;
@@ -249,6 +295,13 @@ void Session::close_stq_peers() {
 }
 
 void Session::release_prompt() {
+    if (split_) {
+        for (int c = 0; c < 2; ++c) {
+            set_card(c);
+            if (stream_) cudaStreamSynchronize(stream_);
+        }
+        close_stq_peers();
+    }
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
         set_card(c);
         release_prompt_card();
