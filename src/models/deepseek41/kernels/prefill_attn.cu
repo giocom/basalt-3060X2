@@ -38,6 +38,7 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 using mqa_tc::e4m3x2_to_h2;
+using mqa_tc::e4m3x8_to_h8;
 using mqa_tc::fp4x8_to_h8;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
@@ -228,18 +229,10 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
                 const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
                 const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                    e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                    e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                    e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                    e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                    e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                    e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                    e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
+                *reinterpret_cast<uint4*>(dst) = e4m3x8_to_h8(u0.x, u0.y, hs);
+                *reinterpret_cast<uint4*>(dst + 8) = e4m3x8_to_h8(u0.z, u0.w, hs);
+                *reinterpret_cast<uint4*>(dst + 16) = e4m3x8_to_h8(u1.x, u1.y, hs);
+                *reinterpret_cast<uint4*>(dst + 24) = e4m3x8_to_h8(u1.z, u1.w, hs);
             } else {
                 const uint4 z = make_uint4(0, 0, 0, 0);
                 *reinterpret_cast<uint4*>(dst) = z;
@@ -283,8 +276,9 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 const uint8_t* row = comp_base + (size_t) r * kCompRowBytes;
                 const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
                 const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
+                const __half2 sc_h2 = kernels::nv4_scale_pair(sc16);
+                const __half2 hs0 = __low2half2(sc_h2);
+                const __half2 hs1 = __high2half2(sc_h2);
                 *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
                 *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
                 *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);

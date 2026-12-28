@@ -93,4 +93,17 @@ struct Product {
 
 void run(const Product& p, void* stream);
 
+/// sm_86 (< sm_100) zero-sync direct FP32->BF16 + cuBLAS GEMM paths for dense MXFP8 weights (returns false on sm_100+
+/// or when disabled, so callers fall back to the standard MXFP8 path).
+bool dense_f32_sm86(const uint8_t* w_mxfp8, int64_t w_rows, int64_t w_cols, const float* x_f32, int64_t rows,
+                    int64_t ld_x, float* dst, int64_t ld_dst, void* stream);
+bool dense_pair_f32_sm86(const uint8_t* w1, int64_t w1_rows, float* dst1, int64_t ld1,
+                         const uint8_t* w2, int64_t w2_rows, float* dst2, int64_t ld2,
+                         int64_t w_cols, const float* x_f32, int64_t rows, int64_t ld_x, void* stream);
+bool grouped_strided_f32_sm86(const uint8_t* w_base, size_t w_stride, int n_groups, int64_t w_rows, int64_t w_cols,
+                              const float* x_f32, int64_t rows, float* dst, int64_t ld_dst, void* stream);
+bool swiglu_clamped_dense_f32_sm86(const uint8_t* w_mxfp8, int64_t w_rows, int64_t w_cols, const float* gate,
+                                   const float* up, float limit, int64_t rows, float* dst, int64_t ld_dst,
+                                   void* stream);
+
 }  // namespace basalt::prefill::mxfp8

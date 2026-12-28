@@ -279,7 +279,8 @@ struct StqPeerSplit {
 inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0, double rows1, int n_tokens,
                                         int n_embd, int fused_rows, bool peer_f16_ok, double main_work,
                                         double main_bytes, const std::vector<StqPeerItem>& peer_items,
-                                        const std::vector<StqPeerItem>& ram_items, bool peer_reduce = false) {
+                                        const std::vector<StqPeerItem>& ram_items, bool peer_reduce = false,
+                                        bool reduce_f16 = false, bool hide_x_p2p = false) {
     StqPeerSplit out;
     out.peer_f16_ok = peer_f16_ok;
     if (link0 <= 0.0 || link1 <= 0.0 || rows0 <= 0.0 || rows1 <= 0.0) return out;
@@ -300,8 +301,8 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
     const double inv_p2p_red = 1.0 / (0.80 * p2p_raw);
     const double x_bytes = (double) n_tokens * (double) n_embd * (peer_f16_ok ? 2.0 : 4.0);
     const double t_x_base = x_bytes / (0.70 * p2p_raw);
-    const double t_x_red = x_bytes * inv_p2p_red;
-    const double t_out_red = (double) n_tokens * out_row * inv_p2p_red;
+    const double t_x_red = hide_x_p2p ? 0.0 : (x_bytes * inv_p2p_red);
+    const double t_out_red = (double) n_tokens * (reduce_f16 ? (2.0 * (double) n_embd) : out_row) * inv_p2p_red;
 
     double m_work0 = main_work, m_ram_b0 = main_bytes;
     for (const StqPeerItem& it : ram_items) {

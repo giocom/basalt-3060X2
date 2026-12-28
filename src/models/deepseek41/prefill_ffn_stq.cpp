@@ -43,7 +43,7 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
-                               cudaStream_t st, std::string& err) {
+                               cudaStream_t st, std::string& err, float* sh_out) {
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
@@ -170,10 +170,23 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
         }
         if (const prefill::ShareRates* rates = stq_share_rates_for(tl)) {
+            // Keep small RAM experts on main (grouped v8 takes ~0.11 ms vs ~0.54 ms dequant on peer) unless small
+            // experts alone exceed 50% of total RAM bytes (e.g. pp512..pp2048); otherwise GPU 1 fills its 50% PCIe
+            // budget with pure large experts while main runs all small experts + remaining large experts.
+            uint64_t small_ram_bytes = 0, total_ram_bytes = 0;
+            for (const ActiveExp& ae : ram_list) {
+                if (ae.from_ram) {
+                    total_ram_bytes += ae.ebytes;
+                    if (ae.ne <= kStqFusedRows) small_ram_bytes += ae.ebytes;
+                }
+            }
+            const bool share_small = peer_list.empty() && small_ram_bytes > 0 &&
+                                     (small_ram_bytes * 2 > total_ram_bytes);
+            if (share_small && !use_reduce && !sp->fp16_x_only()) peer_f16_ok = false;
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                if (!share_small && peer_f16_ok && ae.ne <= kStqFusedRows) {
                     if (ae.from_ram) main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -189,6 +202,31 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     if (a.from_ram != b.from_ram) return a.from_ram > b.from_ram;
                     return a.ne > b.ne;
                 });
+                // In symmetric split mode, reorder each from_ram group as [evens..., odds...] to balance both PCIe
+                // bytes and GEMM FLOPs 50/50.
+                if (is_split_peer && ram_elig.size() >= 2) {
+                    auto interleave_half = [](std::vector<ActiveExp>& v, size_t lo, size_t hi) {
+                        const size_t len = hi - lo;
+                        if (len < 2) return;
+                        // Layout [evens DESC ..., odds ASC ...]: at k = len/2 both sides get 50% bytes & 50% FLOPs;
+                        // when k > len/2 (e.g. main already holds small_ram_bytes), peer picks up the SMALLEST odds
+                        // (+bytes, tiny FLOPs) while main keeps the heaviest odds on its idle Tensor Cores!
+                        std::vector<ActiveExp> tmp;
+                        tmp.reserve(len);
+                        for (size_t i = lo; i < hi; i += 2) tmp.push_back(v[i]);
+                        const size_t last_odd = lo + ((len - 1) | 1);
+                        const size_t odd_start = (last_odd < hi) ? last_odd : (last_odd - 2);
+                        for (size_t i = odd_start; i > lo; i -= 2) {
+                            tmp.push_back(v[i]);
+                            if (i < lo + 2) break;
+                        }
+                        for (size_t i = 0; i < len; ++i) v[lo + i] = tmp[i];
+                    };
+                    size_t mid = 0;
+                    while (mid < ram_elig.size() && ram_elig[mid].from_ram) ++mid;
+                    interleave_half(ram_elig, 0, mid);
+                    interleave_half(ram_elig, mid, ram_elig.size());
+                }
             } else {
                 std::sort(ram_elig.begin(), ram_elig.end(),
                           [](const ActiveExp& a, const ActiveExp& b) { return a.ne < b.ne; });
@@ -209,7 +247,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
 
             const prefillp::StqPeerSplit split = prefillp::plan_stq_peer_split(
                 rates->link0, rates->link1, rates->rows0, rates->rows1, T, n, kStqFusedRows, peer_f16_ok,
-                main_work, main_bytes, p_items, r_items, use_reduce);
+                main_work, main_bytes, p_items, r_items, use_reduce, /*reduce_f16=*/use_reduce,
+                /*hide_x_p2p=*/(sh_out != nullptr));
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
@@ -221,6 +260,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         } else {
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
+    }
+    const bool batch_staged = stq_batch_blobs_[0] && stq_batch_blobs_[1] && stq_v8_plan_ && h_v8_plan_ &&
+                              stq_v8_max_rows_ >= kStqFusedRows;
+    if (batch_staged) {
+        std::stable_partition(other.begin(), other.end(), [](const ActiveExp& ae) {
+            return !ae.src.dev && ae.src.pinned != nullptr && ae.ne <= kStqFusedRows;
+        });
     }
     assign_rows(res_small);
     assign_rows(other);
@@ -359,13 +405,47 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         pj.armed = true;
     }
 
+    // Pre-stage the first batch of pinned-RAM small experts onto main's copy_ stream BEFORE shared() so both GPUs'
+    // PCIe links stream experts at 22.3 GB/s concurrently with main's shared-expert GEMMs!
+    bool prestaged_b0 = false;
+    size_t prestaged_b1 = 0, prestaged_sslot = 0;
+    if (sh_out && batch_staged && !other.empty() && !other[0].src.dev && other[0].src.pinned &&
+        other[0].ne <= kStqFusedRows) {
+        size_t b1 = 0;
+        int64_t brows = 0;
+        while (b1 < other.size() && b1 < kStqBatchExperts &&
+               !other[b1].src.dev && other[b1].src.pinned && other[b1].ne <= kStqFusedRows &&
+               brows + other[b1].ne <= stq_v8_max_rows_) {
+            brows += other[b1].ne;
+            ++b1;
+        }
+        if (b1 >= 2) {
+            prestaged_sslot = (size_t) (stq_stage_seq_++ & 1);
+            Stage& B0 = stage_[prestaged_sslot];
+            uint8_t* const blobs0 = stq_batch_blobs_[prestaged_sslot];
+            cudaStreamWaitEvent(copy_, B0.done, 0);
+            for (size_t g = 0; g < b1; ++g) {
+                cudaMemcpyAsync(blobs0 + g * slot_, other[g].src.pinned, (size_t) other[g].ebytes,
+                                cudaMemcpyHostToDevice, copy_);
+            }
+            cudaEventRecord(B0.copied, copy_);
+            prestaged_b0 = true;
+            prestaged_b1 = b1;
+        }
+    }
+
+    // Run shared() on main GPU right after sp->run() launches GPU 1 so GPU 1 transfers x_f16 and streams its first
+    // experts over PCIe concurrently with main's shared-expert GEMMs (before Phase 1/2 touch gu_).
+    if (sh_out && !shared(il, T, x, sh_out, st, err)) return false;
+
     // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
     // launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2 touches `gu_`).
+    size_t p1_plan_off = 0;
     if (!res_small.empty()) {
         const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
         uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
         uint32_t* const d_base = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
-        size_t plan_off = 0;
+        size_t& plan_off = p1_plan_off;
         for (size_t b0 = 0; b0 < res_small.size();) {
             size_t b1 = b0;
             int64_t batch_rows = 0;
@@ -452,8 +532,116 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
     }
 
-    // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+    // Phase 2: non-resident small experts (batched grouped v8 when >= 2 consecutive pinned-RAM small experts) and
+    // all large experts (double-buffered FP16 dequant + GEMM).
+    size_t stq_v8_plan_off = p1_plan_off;
+    const size_t stq_v8_vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
     for (size_t i = 0; i < other.size(); ++i) {
+        if (batch_staged && !other[i].src.dev && other[i].src.pinned && other[i].ne <= kStqFusedRows) {
+            size_t b1 = i;
+            int64_t batch_rows = 0;
+            while (b1 < other.size() && (b1 - i) < kStqBatchExperts &&
+                   !other[b1].src.dev && other[b1].src.pinned && other[b1].ne <= kStqFusedRows &&
+                   batch_rows + other[b1].ne <= stq_v8_max_rows_) {
+                batch_rows += other[b1].ne;
+                ++b1;
+            }
+            const int ng = (int) (b1 - i);
+            const size_t words = (size_t) (7 * ng + 2);
+            if (ng >= 2 && stq_v8_plan_off + words <= stq_v8_plan_words_) {
+                size_t sslot = 0;
+                uint8_t* blobs = nullptr;
+                if (i == 0 && prestaged_b0 && b1 == prestaged_b1) {
+                    sslot = prestaged_sslot;
+                    blobs = stq_batch_blobs_[sslot];
+                    prestaged_b0 = false;
+                } else {
+                    sslot = (size_t) (stq_stage_seq_++ & 1);
+                    blobs = stq_batch_blobs_[sslot];
+                    Stage& B_copy = stage_[sslot];
+                    cudaStreamWaitEvent(copy_, B_copy.done, 0);
+                    for (int g = 0; g < ng; ++g) {
+                        const ActiveExp& ae_g = other[i + (size_t) g];
+                        cudaMemcpyAsync(blobs + (size_t) g * slot_, ae_g.src.pinned, (size_t) ae_g.ebytes,
+                                        cudaMemcpyHostToDevice, copy_);
+                    }
+                    cudaEventRecord(B_copy.copied, copy_);
+                }
+                Stage& B = stage_[sslot];
+                cudaStreamWaitEvent(st, B.copied, 0);
+                const int64_t batch_pos = other[i].pos;
+                std::vector<unsigned long long> ptr((size_t) ng);
+                std::vector<int32_t> gstart((size_t) ng + 1);
+                std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+                std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+                std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+                int32_t row_cur = 0;
+                for (int g = 0; g < ng; ++g) {
+                    const ActiveExp& ae_g = other[i + (size_t) g];
+                    ptr[(size_t) g] = (unsigned long long) (blobs + (size_t) g * slot_);
+                    gstart[(size_t) g] = row_cur;
+                    row_cur += (int32_t) ae_g.ne;
+                    vec_off[(size_t) g] = (uint32_t) (ae_g.L.bytes - stq_v8_vec_bytes);
+                    dn_off[(size_t) g] = (uint32_t) ae_g.L.down_off;
+                }
+                gstart[(size_t) ng] = row_cur;
+                constexpr int kStqMaxBuckets = kernels::cpu::kExl3MaxRateBuckets;
+                kernels::Exl3RateBucket gu_b[kStqMaxBuckets], d_b[kStqMaxBuckets];
+                int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                bool b_ok = true;
+                for (int g0 = 0; g0 < ng && b_ok; ++g0) {
+                    if (!gdone[(size_t) g0]) {
+                        if (n_gu >= kStqMaxBuckets) { b_ok = false; break; }
+                        const int t = other[i + (size_t) g0].L.gu_type, off = gpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!gdone[(size_t) g] && other[i + (size_t) g].L.gu_type == t) {
+                                gdone[(size_t) g] = 1;
+                                gu_idx[(size_t) gpos++] = g;
+                            }
+                        gu_b[n_gu++] = {t, off, gpos - off, other[i + (size_t) g0].L.up_off};
+                    }
+                    if (!ddone[(size_t) g0]) {
+                        if (n_d >= kStqMaxBuckets) { b_ok = false; break; }
+                        const int t = other[i + (size_t) g0].L.d_type, off = dpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!ddone[(size_t) g] && other[i + (size_t) g].L.d_type == t) {
+                                ddone[(size_t) g] = 1;
+                                d_idx[(size_t) dpos++] = g;
+                            }
+                        d_b[n_d++] = {t, off, dpos - off, 0};
+                    }
+                }
+                if (b_ok) {
+                    const size_t off_start = 2 * (size_t) ng;
+                    const size_t off_ng = off_start + (size_t) ng + 1;
+                    const size_t off_vec = off_ng + 1;
+                    const size_t off_dn = off_vec + (size_t) ng;
+                    const size_t off_gui = off_dn + (size_t) ng;
+                    const size_t off_di = off_gui + (size_t) ng;
+                    uint32_t* const hp = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_ + stq_v8_plan_off;
+                    uint32_t* const dp = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_ + stq_v8_plan_off;
+                    std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
+                    std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
+                    hp[off_ng] = (uint32_t) ng;
+                    std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
+                    std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
+                    std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
+                    std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
+                    cudaMemcpyAsync(dp, hp, words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                    kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                    (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                    ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                    (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                    (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_,
+                                                    st, limit);
+                    cudaEventRecord(B.done, st);
+                    stq_v8_plan_off = (stq_v8_plan_off + words + 1) & ~size_t(1);
+                    i = b1 - 1;
+                    continue;
+                }
+                cudaEventRecord(B.done, st);
+            }
+        }
         const ActiveExp& ae = other[i];
         const int e = ae.e;
         const int64_t pos = ae.pos;
@@ -564,6 +752,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    if (prestaged_b0) {
+        cudaStreamWaitEvent(st, stage_[prestaged_sslot].copied, 0);
+        cudaEventRecord(stage_[prestaged_sslot].done, st);
+        prestaged_b0 = false;
+    }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;
@@ -579,7 +772,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         cudaStreamSynchronize(copy_);
         cudaStreamSynchronize(dq_st_);
     }
-    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
+    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev, reduce_out);
     return true;
 }
 

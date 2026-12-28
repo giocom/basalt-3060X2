@@ -981,9 +981,73 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 namespace {
 
-__device__ __forceinline__ float e4m3_byte_to_f32_safe(uint8_t b) {
-    if ((b & 0x7fu) == 0x7fu) return 0.0f;
-    return __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) b, __NV_E4M3));
+__device__ __forceinline__ uint32_t e4m3_to_f16_safe_u16(uint32_t b) {
+    const uint32_t s = (b & 0x80u) << 8;
+    const uint32_t v = b & 0x7Fu;
+    const uint32_t norm = (v << 7) + 0x2000u;
+    const uint32_t sub = (__byte_perm(0x1E1C1800u, 0x23222120u, v & 7u) & 0xFFu) << 8;
+    return (v == 0x7Fu) ? 0u : (s | ((v < 8u) ? sub : norm));
+}
+
+__device__ __forceinline__ __nv_bfloat162 e4m3x2_scale_to_bf162(uint16_t pair, float sc) {
+    const uint32_t h_bits = e4m3_to_f16_safe_u16(pair & 0xffu) | (e4m3_to_f16_safe_u16(pair >> 8) << 16);
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h_bits));
+    return __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+}
+
+__global__ void f32_grouped_to_bf16_kernel(const float* __restrict__ src, int64_t rows, int64_t cols, int64_t ld_src,
+                                           int g0, int ng, __nv_bfloat16* __restrict__ dst) {
+    // Coalesced linear read of [rows][ng * cols] slice starting at column g0 * cols, writing group-major [ng][rows][cols].
+    const int64_t r = (int64_t) blockIdx.y;
+    const int64_t total4 = ((int64_t) ng * cols) >> 2;
+    const int64_t idx4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || idx4 >= total4) return;
+    const int64_t col_off = idx4 << 2;
+    const int64_t g = col_off / cols;
+    const int64_t c = col_off - g * cols;
+    const float4 v = *reinterpret_cast<const float4*>(src + r * ld_src + (int64_t) g0 * cols + col_off);
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out_w;
+    out_w.x = *reinterpret_cast<const unsigned*>(&b01);
+    out_w.y = *reinterpret_cast<const unsigned*>(&b23);
+    *reinterpret_cast<uint2*>(dst + (g * rows + r) * cols + c) = out_w;
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, int64_t rows, int64_t cols, int64_t ld_src,
+                                   __nv_bfloat16* __restrict__ dst) {
+    const int64_t r = (int64_t) blockIdx.y;
+    const int64_t col4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    if (r >= rows || col4 >= cols) return;
+    const float4 v = *reinterpret_cast<const float4*>(src + r * ld_src + col4);
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+    uint2 out_w;
+    out_w.x = *reinterpret_cast<const unsigned*>(&b01);
+    out_w.y = *reinterpret_cast<const unsigned*>(&b23);
+    *reinterpret_cast<uint2*>(dst + r * cols + col4) = out_w;
+}
+
+__global__ void swiglu_clamped_to_bf16_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                              int64_t rows, int64_t cols, float limit,
+                                              __nv_bfloat16* __restrict__ dst) {
+    const int64_t r = (int64_t) blockIdx.y;
+    const int64_t col4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) << 2;
+    if (r >= rows || col4 >= cols) return;
+    const float4 gv = *reinterpret_cast<const float4*>(gate + r * (up ? cols : 2 * cols) + col4);
+    const float4 uv = up ? *reinterpret_cast<const float4*>(up + r * cols + col4)
+                         : *reinterpret_cast<const float4*>(gate + r * 2 * cols + cols + col4);
+    auto h = [limit](float gx, float ux) {
+        gx = fminf(gx, limit);
+        ux = fminf(fmaxf(ux, -limit), limit);
+        return __fdiv_rn(gx, 1.0f + __expf(-gx)) * ux;
+    };
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(h(gv.x, uv.x), h(gv.y, uv.y));
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(h(gv.z, uv.z), h(gv.w, uv.w));
+    uint2 out_w;
+    out_w.x = *reinterpret_cast<const unsigned*>(&b01);
+    out_w.y = *reinterpret_cast<const unsigned*>(&b23);
+    *reinterpret_cast<uint2*>(dst + r * cols + col4) = out_w;
 }
 
 __device__ __forceinline__ float ue8m0_valid_scale_f32(uint8_t u) {
@@ -1004,12 +1068,8 @@ __global__ void dequant_mxfp8_w_bf16_kernel(const uint8_t* __restrict__ w_src, i
     const uint8_t u = blk[lane >> 3];
     const float sc = ue8m0_valid_scale_f32(u);
     const uint32_t packed = *reinterpret_cast<const uint32_t*>(blk + 4 + (lane << 2));
-    const float v0 = e4m3_byte_to_f32_safe((uint8_t) (packed & 0xffu)) * sc;
-    const float v1 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 8) & 0xffu)) * sc;
-    const float v2 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 16) & 0xffu)) * sc;
-    const float v3 = e4m3_byte_to_f32_safe((uint8_t) (packed >> 24)) * sc;
-    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
-    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+    const __nv_bfloat162 b01 = e4m3x2_scale_to_bf162((uint16_t) (packed & 0xffffu), sc);
+    const __nv_bfloat162 b23 = e4m3x2_scale_to_bf162((uint16_t) (packed >> 16), sc);
     uint2 out_w;
     out_w.x = *reinterpret_cast<const unsigned*>(&b01);
     out_w.y = *reinterpret_cast<const unsigned*>(&b23);
@@ -1029,12 +1089,8 @@ __global__ void dequant_mxfp8_a_bf16_kernel(const uint8_t* __restrict__ a_codes,
     const uint8_t u = a_scales[src_row * (w_cols >> 5) + (g << 2) + (lane >> 3)];
     const float sc = ue8m0_valid_scale_f32(u);
     const uint32_t packed = *reinterpret_cast<const uint32_t*>(a_codes + src_row * w_cols + (g << 7) + (lane << 2));
-    const float v0 = e4m3_byte_to_f32_safe((uint8_t) (packed & 0xffu)) * sc;
-    const float v1 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 8) & 0xffu)) * sc;
-    const float v2 = e4m3_byte_to_f32_safe((uint8_t) ((packed >> 16) & 0xffu)) * sc;
-    const float v3 = e4m3_byte_to_f32_safe((uint8_t) (packed >> 24)) * sc;
-    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
-    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+    const __nv_bfloat162 b01 = e4m3x2_scale_to_bf162((uint16_t) (packed & 0xffffu), sc);
+    const __nv_bfloat162 b23 = e4m3x2_scale_to_bf162((uint16_t) (packed >> 16), sc);
     uint2 out_w;
     out_w.x = *reinterpret_cast<const unsigned*>(&b01);
     out_w.y = *reinterpret_cast<const unsigned*>(&b23);
@@ -1081,12 +1137,13 @@ struct Sm86Mxfp8BlasCtx {
             cudaGetLastError();
             blas_ws = nullptr;
         }
-        // Try 16 MiB W + 12 MiB A + 8 MiB C = 36 MiB; fall back to half if VRAM is tight.
-        const size_t tries[2][3] = {
+        // Try 32 MiB W + 32 MiB A + 16 MiB C = 80 MiB (fits 4x wo_a groups for StridedBatched); fall back if tight.
+        const size_t tries[3][3] = {
+            {16u << 20, 16u << 20, 4u << 20},
             {8u << 20, 6u << 20, 2u << 20},
             {4u << 20, 3u << 20, 1u << 20},
         };
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < 3; ++t) {
             if (cudaMalloc(&w_buf, tries[t][0] * sizeof(__nv_bfloat16)) == cudaSuccess &&
                 cudaMalloc(&a_buf, tries[t][1] * sizeof(__nv_bfloat16)) == cudaSuccess &&
                 cudaMalloc(&c_buf, tries[t][2] * sizeof(float)) == cudaSuccess) {
@@ -1166,44 +1223,92 @@ bool try_run_sm86_cublas(const Product& p, int dev, cudaStream_t s) {
                                         : (p.base + (size_t) e * p.stride)) + p.w_off;
 
         const int64_t M_step = std::min(cnt, max_M_a);
-        for (int64_t m0 = 0; m0 < cnt; m0 += M_step) {
-            const int64_t M_cur = std::min(M_step, cnt - m0);
-            const dim3 grid_a(deq_bx, (unsigned) M_cur);
-            dequant_mxfp8_a_bf16_kernel<<<grid_a, deq_threads, 0, s>>>(
-                a_codes, a_scales, p.ids, b0 + m0, M_cur, K, ctx.a_buf);
-
+        const bool n_outer = (cnt > M_step) && (N_all > max_N_w || (p.dst_ids != nullptr));
+        if (n_outer) {
+            // Dequantize each weight strip ONCE across all M slices instead of repeating per M slice.
             int64_t N_step = std::min(N_all, max_N_w);
             if (p.dst_ids) {
-                const int64_t max_N_c = ((int64_t) (ctx.c_cap_elems / (size_t) M_cur)) & ~3ll;
-                if (max_N_c < 4) return false;
-                N_step = std::min(N_step, max_N_c);
+                const int64_t max_N_c = ((int64_t) (ctx.c_cap_elems / (size_t) M_step)) & ~3ll;
+                if (max_N_c >= 64) N_step = std::min(N_step, max_N_c);
             }
             for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
                 const int64_t N_cur = std::min(N_step, N_all - n0);
                 const dim3 grid_w(deq_bx, (unsigned) N_cur);
                 dequant_mxfp8_w_bf16_kernel<<<grid_w, deq_threads, 0, s>>>(
                     w_src, n0, N_cur, K, ctx.w_buf);
-
-                float* y_ptr = p.dst_ids ? ctx.c_buf : (p.dst + (b0 + m0) * p.ld_dst + n0);
-                const int ldy = p.dst_ids ? (int) N_cur : (int) p.ld_dst;
-                const cublasStatus_t st = cublasGemmEx(
-                    ctx.h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    (int) N_cur, (int) M_cur, (int) K,
-                    &one,
-                    ctx.w_buf, CUDA_R_16BF, (int) K,
-                    ctx.a_buf, CUDA_R_16BF, (int) K,
-                    &zero,
-                    y_ptr, CUDA_R_32F, ldy,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                if (st != CUBLAS_STATUS_SUCCESS) {
-                    basalt::log::error("basalt", "prefill mxfp8: sm86 cublasGemmEx failed (%d)", (int) st);
-                    std::exit(1);
-                }
+                int64_t m_inc = M_step;
                 if (p.dst_ids) {
-                    const int64_t n4 = N_cur >> 2;
-                    const dim3 grid_s((unsigned) ((n4 + 255) / 256), (unsigned) M_cur);
-                    scatter_f32_rows_kernel<<<grid_s, 256, 0, s>>>(
-                        ctx.c_buf, p.dst_ids, b0 + m0, M_cur, N_cur, n0, p.dst, p.ld_dst);
+                    const int64_t max_M_c = std::max<int64_t>(1, (int64_t) (ctx.c_cap_elems / (size_t) N_cur));
+                    m_inc = std::min(m_inc, max_M_c);
+                }
+                for (int64_t m0 = 0; m0 < cnt; m0 += m_inc) {
+                    const int64_t M_cur = std::min(m_inc, cnt - m0);
+                    const dim3 grid_a(deq_bx, (unsigned) M_cur);
+                    dequant_mxfp8_a_bf16_kernel<<<grid_a, deq_threads, 0, s>>>(
+                        a_codes, a_scales, p.ids, b0 + m0, M_cur, K, ctx.a_buf);
+                    float* y_ptr = p.dst_ids ? ctx.c_buf : (p.dst + (b0 + m0) * p.ld_dst + n0);
+                    const int ldy = p.dst_ids ? (int) N_cur : (int) p.ld_dst;
+                    const cublasStatus_t st = cublasGemmEx(
+                        ctx.h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        (int) N_cur, (int) M_cur, (int) K,
+                        &one,
+                        ctx.w_buf, CUDA_R_16BF, (int) K,
+                        ctx.a_buf, CUDA_R_16BF, (int) K,
+                        &zero,
+                        y_ptr, CUDA_R_32F, ldy,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        basalt::log::error("basalt", "prefill mxfp8: sm86 cublasGemmEx failed (%d)", (int) st);
+                        std::exit(1);
+                    }
+                    if (p.dst_ids) {
+                        const int64_t n4 = N_cur >> 2;
+                        const dim3 grid_s((unsigned) ((n4 + 255) / 256), (unsigned) M_cur);
+                        scatter_f32_rows_kernel<<<grid_s, 256, 0, s>>>(
+                            ctx.c_buf, p.dst_ids, b0 + m0, M_cur, N_cur, n0, p.dst, p.ld_dst);
+                    }
+                }
+            }
+        } else {
+            for (int64_t m0 = 0; m0 < cnt; m0 += M_step) {
+                const int64_t M_cur = std::min(M_step, cnt - m0);
+                const dim3 grid_a(deq_bx, (unsigned) M_cur);
+                dequant_mxfp8_a_bf16_kernel<<<grid_a, deq_threads, 0, s>>>(
+                    a_codes, a_scales, p.ids, b0 + m0, M_cur, K, ctx.a_buf);
+
+                int64_t N_step = std::min(N_all, max_N_w);
+                if (p.dst_ids) {
+                    const int64_t max_N_c = ((int64_t) (ctx.c_cap_elems / (size_t) M_cur)) & ~3ll;
+                    if (max_N_c < 4) return false;
+                    N_step = std::min(N_step, max_N_c);
+                }
+                for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+                    const int64_t N_cur = std::min(N_step, N_all - n0);
+                    const dim3 grid_w(deq_bx, (unsigned) N_cur);
+                    dequant_mxfp8_w_bf16_kernel<<<grid_w, deq_threads, 0, s>>>(
+                        w_src, n0, N_cur, K, ctx.w_buf);
+
+                    float* y_ptr = p.dst_ids ? ctx.c_buf : (p.dst + (b0 + m0) * p.ld_dst + n0);
+                    const int ldy = p.dst_ids ? (int) N_cur : (int) p.ld_dst;
+                    const cublasStatus_t st = cublasGemmEx(
+                        ctx.h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        (int) N_cur, (int) M_cur, (int) K,
+                        &one,
+                        ctx.w_buf, CUDA_R_16BF, (int) K,
+                        ctx.a_buf, CUDA_R_16BF, (int) K,
+                        &zero,
+                        y_ptr, CUDA_R_32F, ldy,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (st != CUBLAS_STATUS_SUCCESS) {
+                        basalt::log::error("basalt", "prefill mxfp8: sm86 cublasGemmEx failed (%d)", (int) st);
+                        std::exit(1);
+                    }
+                    if (p.dst_ids) {
+                        const int64_t n4 = N_cur >> 2;
+                        const dim3 grid_s((unsigned) ((n4 + 255) / 256), (unsigned) M_cur);
+                        scatter_f32_rows_kernel<<<grid_s, 256, 0, s>>>(
+                            ctx.c_buf, p.dst_ids, b0 + m0, M_cur, N_cur, n0, p.dst, p.ld_dst);
+                    }
                 }
             }
         }
@@ -1325,6 +1430,252 @@ void run(const Product& p, void* stream) {
     else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else                         gemm_kernel<false, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     ck("run");
+}
+
+
+bool dense_f32_sm86(const uint8_t* w_mxfp8, int64_t w_rows, int64_t w_cols, const float* x_f32, int64_t rows,
+                    int64_t ld_x, float* dst, int64_t ld_dst, void* stream) {
+    if (rows <= 0) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (!sm86_mxfp8_cublas_enabled(dev)) return false;
+    if ((w_rows & 3) != 0 || (w_cols & 127) != 0 || (ld_x & 3) != 0) return false;
+
+    auto& ctx = g_sm86_blas[dev];
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    if (!ctx.init()) return false;
+
+    const int64_t K = w_cols;
+    const int64_t N_all = w_rows;
+    const int64_t gpr = K >> 7;
+    const int deq_threads = gpr <= 32 ? (int) (gpr * 32) : 256;
+    const unsigned deq_bx = (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8);
+    const unsigned cast_bx = (unsigned) (((K >> 2) + 255) / 256);
+
+    const int64_t max_N_w = std::max<int64_t>(4, ((int64_t) (ctx.w_cap_elems / (size_t) K)) & ~3ll);
+    const int64_t max_M_a = std::max<int64_t>(1, (int64_t) (ctx.a_cap_elems / (size_t) K));
+    if (max_N_w < 4 || max_M_a < 1) return false;
+
+    const cudaStream_t s = (cudaStream_t) stream;
+    cublasSetStream(ctx.h, s);
+    const float one = 1.0f, zero = 0.0f;
+
+    const int64_t M_step = std::min(rows, max_M_a);
+    const int64_t N_step = std::min(N_all, max_N_w);
+    if (rows > M_step && N_all > N_step) {
+        for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+            const int64_t N_cur = std::min(N_step, N_all - n0);
+            dequant_mxfp8_w_bf16_kernel<<<dim3(deq_bx, (unsigned) N_cur), deq_threads, 0, s>>>(
+                w_mxfp8, n0, N_cur, K, ctx.w_buf);
+            for (int64_t m0 = 0; m0 < rows; m0 += M_step) {
+                const int64_t M_cur = std::min(M_step, rows - m0);
+                f32_to_bf16_kernel<<<dim3(cast_bx, (unsigned) M_cur), 256, 0, s>>>(
+                    x_f32 + m0 * ld_x, M_cur, K, ld_x, ctx.a_buf);
+                const cublasStatus_t st = cublasGemmEx(
+                    ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N_cur, (int) M_cur, (int) K, &one,
+                    ctx.w_buf, CUDA_R_16BF, (int) K, ctx.a_buf, CUDA_R_16BF, (int) K, &zero,
+                    dst + m0 * ld_dst + n0, CUDA_R_32F, (int) ld_dst,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    basalt::log::error("basalt", "prefill mxfp8: sm86 dense cublasGemmEx failed (%d)", (int) st);
+                    std::exit(1);
+                }
+            }
+        }
+    } else {
+        for (int64_t m0 = 0; m0 < rows; m0 += M_step) {
+            const int64_t M_cur = std::min(M_step, rows - m0);
+            f32_to_bf16_kernel<<<dim3(cast_bx, (unsigned) M_cur), 256, 0, s>>>(
+                x_f32 + m0 * ld_x, M_cur, K, ld_x, ctx.a_buf);
+            for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+                const int64_t N_cur = std::min(N_step, N_all - n0);
+                dequant_mxfp8_w_bf16_kernel<<<dim3(deq_bx, (unsigned) N_cur), deq_threads, 0, s>>>(
+                    w_mxfp8, n0, N_cur, K, ctx.w_buf);
+                const cublasStatus_t st = cublasGemmEx(
+                    ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N_cur, (int) M_cur, (int) K, &one,
+                    ctx.w_buf, CUDA_R_16BF, (int) K, ctx.a_buf, CUDA_R_16BF, (int) K, &zero,
+                    dst + m0 * ld_dst + n0, CUDA_R_32F, (int) ld_dst,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    basalt::log::error("basalt", "prefill mxfp8: sm86 dense cublasGemmEx failed (%d)", (int) st);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    ck("dense_f32_sm86");
+    return true;
+}
+
+bool dense_pair_f32_sm86(const uint8_t* w1, int64_t w1_rows, float* dst1, int64_t ld1,
+                         const uint8_t* w2, int64_t w2_rows, float* dst2, int64_t ld2,
+                         int64_t w_cols, const float* x_f32, int64_t rows, int64_t ld_x, void* stream) {
+    if (rows <= 0) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (!sm86_mxfp8_cublas_enabled(dev)) return false;
+    if ((w1_rows & 3) != 0 || (w2_rows & 3) != 0 || (w_cols & 127) != 0 || (ld_x & 3) != 0) return false;
+
+    auto& ctx = g_sm86_blas[dev];
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    if (!ctx.init()) return false;
+
+    const int64_t K = w_cols;
+    const int64_t gpr = K >> 7;
+    const int deq_threads = gpr <= 32 ? (int) (gpr * 32) : 256;
+    const unsigned deq_bx = (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8);
+    const unsigned cast_bx = (unsigned) (((K >> 2) + 255) / 256);
+    const int64_t max_N_w = std::max<int64_t>(4, ((int64_t) (ctx.w_cap_elems / (size_t) K)) & ~3ll);
+    const int64_t max_M_a = std::max<int64_t>(1, (int64_t) (ctx.a_cap_elems / (size_t) K));
+    if (max_N_w < 4 || max_M_a < 1) return false;
+
+    const cudaStream_t s = (cudaStream_t) stream;
+    cublasSetStream(ctx.h, s);
+    const float one = 1.0f, zero = 0.0f;
+    const int64_t M_step = std::min(rows, max_M_a);
+
+    auto run_one_m = [&](const uint8_t* w_src, int64_t N_all, float* dst, int64_t ld_dst, int64_t m0, int64_t M_cur) {
+        const int64_t N_step = std::min(N_all, max_N_w);
+        for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+            const int64_t N_cur = std::min(N_step, N_all - n0);
+            dequant_mxfp8_w_bf16_kernel<<<dim3(deq_bx, (unsigned) N_cur), deq_threads, 0, s>>>(
+                w_src, n0, N_cur, K, ctx.w_buf);
+            const cublasStatus_t st = cublasGemmEx(
+                ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N_cur, (int) M_cur, (int) K, &one,
+                ctx.w_buf, CUDA_R_16BF, (int) K, ctx.a_buf, CUDA_R_16BF, (int) K, &zero,
+                dst + m0 * ld_dst + n0, CUDA_R_32F, (int) ld_dst,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                basalt::log::error("basalt", "prefill mxfp8: sm86 dense_pair cublasGemmEx failed (%d)", (int) st);
+                std::exit(1);
+            }
+        }
+    };
+
+    for (int64_t m0 = 0; m0 < rows; m0 += M_step) {
+        const int64_t M_cur = std::min(M_step, rows - m0);
+        f32_to_bf16_kernel<<<dim3(cast_bx, (unsigned) M_cur), 256, 0, s>>>(
+            x_f32 + m0 * ld_x, M_cur, K, ld_x, ctx.a_buf);
+        run_one_m(w1, w1_rows, dst1, ld1, m0, M_cur);
+        run_one_m(w2, w2_rows, dst2, ld2, m0, M_cur);
+    }
+    ck("dense_pair_f32_sm86");
+    return true;
+}
+
+bool grouped_strided_f32_sm86(const uint8_t* w_base, size_t w_stride, int n_groups, int64_t w_rows, int64_t w_cols,
+                              const float* x_f32, int64_t rows, float* dst, int64_t ld_dst, void* stream) {
+    if (rows <= 0 || n_groups <= 0) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (!sm86_mxfp8_cublas_enabled(dev)) return false;
+    if ((w_rows & 3) != 0 || (w_cols & 127) != 0) return false;
+
+    auto& ctx = g_sm86_blas[dev];
+    std::unique_lock<std::mutex> lk(ctx.mu);
+    if (!ctx.init()) return false;
+
+    const int64_t K = w_cols;
+    const int64_t N = w_rows;
+    const int64_t ld_x = (int64_t) n_groups * K;
+    const size_t w_elems_per_g = (size_t) N * (size_t) K;
+    const size_t a_elems_per_g = (size_t) rows * (size_t) K;
+    const int batch_g = (int) std::min<size_t>({(size_t) n_groups,
+                                                w_elems_per_g ? (ctx.w_cap_elems / w_elems_per_g) : 0u,
+                                                a_elems_per_g ? (ctx.a_cap_elems / a_elems_per_g) : 0u});
+    if (batch_g >= 2) {
+        const int64_t gpr = K >> 7;
+        const int deq_threads = gpr <= 32 ? (int) (gpr * 32) : 256;
+        const unsigned deq_bx = (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8);
+        const cudaStream_t s = (cudaStream_t) stream;
+        cublasSetStream(ctx.h, s);
+        const float one = 1.0f, zero = 0.0f;
+
+        for (int g0 = 0; g0 < n_groups; g0 += batch_g) {
+            const int ng = std::min(batch_g, n_groups - g0);
+            const unsigned bx = (unsigned) ((((int64_t) ng * K >> 2) + 255) / 256);
+            f32_grouped_to_bf16_kernel<<<dim3(bx, (unsigned) rows), 256, 0, s>>>(
+                x_f32, rows, K, ld_x, g0, ng, ctx.a_buf);
+            for (int i = 0; i < ng; ++i) {
+                dequant_mxfp8_w_bf16_kernel<<<dim3(deq_bx, (unsigned) N), deq_threads, 0, s>>>(
+                    w_base + (size_t) (g0 + i) * w_stride, 0, N, K, ctx.w_buf + (size_t) i * w_elems_per_g);
+            }
+            const cublasStatus_t st = cublasGemmStridedBatchedEx(
+                ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) rows, (int) K, &one,
+                ctx.w_buf, CUDA_R_16BF, (int) K, (long long) w_elems_per_g,
+                ctx.a_buf, CUDA_R_16BF, (int) K, (long long) a_elems_per_g, &zero,
+                dst + (size_t) g0 * (size_t) N, CUDA_R_32F, (int) ld_dst, (long long) N, ng,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                basalt::log::error("basalt", "prefill mxfp8: sm86 batched cublasGemmEx failed (%d)", (int) st);
+                std::exit(1);
+            }
+        }
+        ck("grouped_strided_f32_sm86");
+        return true;
+    }
+    lk.unlock();
+    for (int g = 0; g < n_groups; ++g) {
+        if (!dense_f32_sm86(w_base + (size_t) g * w_stride, w_rows, w_cols, x_f32 + (size_t) g * w_cols, rows, ld_x,
+                            dst + (size_t) g * w_rows, ld_dst, stream))
+            return false;
+    }
+    return true;
+}
+
+bool swiglu_clamped_dense_f32_sm86(const uint8_t* w_mxfp8, int64_t w_rows, int64_t w_cols, const float* gate,
+                                   const float* up, float limit, int64_t rows, float* dst, int64_t ld_dst,
+                                   void* stream) {
+    if (rows <= 0) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (!sm86_mxfp8_cublas_enabled(dev)) return false;
+    if ((w_rows & 3) != 0 || (w_cols & 127) != 0 || !(limit > 0.0f)) return false;
+
+    auto& ctx = g_sm86_blas[dev];
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    if (!ctx.init()) return false;
+
+    const int64_t K = w_cols;
+    const int64_t N_all = w_rows;
+    const int64_t gpr = K >> 7;
+    const int deq_threads = gpr <= 32 ? (int) (gpr * 32) : 256;
+    const unsigned deq_bx = (unsigned) (gpr <= 32 ? 1 : (gpr + 7) / 8);
+    const unsigned cast_bx = (unsigned) (((K >> 2) + 255) / 256);
+
+    const int64_t max_N_w = std::max<int64_t>(4, ((int64_t) (ctx.w_cap_elems / (size_t) K)) & ~3ll);
+    const int64_t max_M_a = std::max<int64_t>(1, (int64_t) (ctx.a_cap_elems / (size_t) K));
+    if (max_N_w < 4 || max_M_a < 1) return false;
+
+    const cudaStream_t s = (cudaStream_t) stream;
+    cublasSetStream(ctx.h, s);
+    const float one = 1.0f, zero = 0.0f;
+
+    const int64_t M_step = std::min(rows, max_M_a);
+    const int64_t N_step = std::min(N_all, max_N_w);
+    for (int64_t m0 = 0; m0 < rows; m0 += M_step) {
+        const int64_t M_cur = std::min(M_step, rows - m0);
+        const float* g_ptr = gate + m0 * (up ? K : 2 * K);
+        const float* u_ptr = up ? (up + m0 * K) : nullptr;
+        swiglu_clamped_to_bf16_kernel<<<dim3(cast_bx, (unsigned) M_cur), 256, 0, s>>>(
+            g_ptr, u_ptr, M_cur, K, limit, ctx.a_buf);
+        for (int64_t n0 = 0; n0 < N_all; n0 += N_step) {
+            const int64_t N_cur = std::min(N_step, N_all - n0);
+            dequant_mxfp8_w_bf16_kernel<<<dim3(deq_bx, (unsigned) N_cur), deq_threads, 0, s>>>(
+                w_mxfp8, n0, N_cur, K, ctx.w_buf);
+            const cublasStatus_t st = cublasGemmEx(
+                ctx.h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N_cur, (int) M_cur, (int) K, &one,
+                ctx.w_buf, CUDA_R_16BF, (int) K, ctx.a_buf, CUDA_R_16BF, (int) K, &zero,
+                dst + m0 * ld_dst + n0, CUDA_R_32F, (int) ld_dst,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                basalt::log::error("basalt", "prefill mxfp8: sm86 swiglu cublasGemmEx failed (%d)", (int) st);
+                std::exit(1);
+            }
+        }
+    }
+    ck("swiglu_clamped_dense_f32_sm86");
+    return true;
 }
 
 }  // namespace basalt::prefill::mxfp8

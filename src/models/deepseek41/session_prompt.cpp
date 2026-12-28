@@ -304,8 +304,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         m_.clear_shared_prefill();
     }
     const prefillp::Dims d = m_.prompt_dims();
-    // what every card holds is what the chunk gets: a split sizes to the tighter card
-    uint64_t free_b = ~0ull, total_b = 0;
+    uint64_t free_c[2] = {0, 0}, free_b = ~0ull, total_b = 0;
     std::string why;
     for (int c = 0; c < nc_; ++c) {
         uint64_t f = 0;
@@ -313,46 +312,81 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
             err = "deepseek41: cannot read the free device memory: " + why;
             return false;
         }
+        free_c[c] = f;
         free_b = std::min(free_b, f);
     }
-    // the reserve stays free through the read: the chunk halves to fit above it
+    // Check if asymmetric split sizing applies: Card 0 holds layers 0..yl-1 and processes all tokens (up to 16K in 1 pass),
+    // while Card 1 holds layers yl..n_layers-1 and only ever runs <= past_yl rows past layer yl's compressor.
+    int yl_skip = -1;
+    if (split_ && !short_prompt_ && m_.tiers().prompt_skip && !d.native_experts) {
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (g_.compress_ratio[(size_t) l] == 1) { yl_skip = l; break; }
+        if (yl_skip > 0 && yl_skip == m_.split_at()) {
+            for (int l : m_.pack().engram.layers)
+                if (l >= yl_skip) { yl_skip = -1; break; }
+        } else {
+            yl_skip = -1;
+        }
+    }
+    const bool use_asym = (yl_skip > 0);
+    // All-STQ packs skip unused MMQ q8 buffers and cap gu_ to STQ needs (~300+ MiB savings per card).
+    auto stq_saved = [&](int ch) -> uint64_t {
+        if (d.native_experts) return 0;
+        const uint64_t R = (uint64_t) prefillp::stage_rows(d.n_used, ch, d.n_expert);
+        const uint64_t q8_mmq = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
+        const uint64_t gu_mmq = R * (uint64_t) d.n_ff_exp * 8;
+        const uint64_t stq_keep = (uint64_t) 2048 * ((uint64_t) d.n_embd * 2 + (uint64_t) d.n_ff_exp * 10) + (64ull << 20);
+        return (q8_mmq + gu_mmq > stq_keep) ? (q8_mmq + gu_mmq - stq_keep) : 0;
+    };
     std::string te;
     uint64_t floor_b = 0;
     for (int c = 0; c < nc_; ++c)
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
-    const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
-    // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
-    // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
-    // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
-    prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
-    // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
+    const uint64_t base_margin = beside ? prefillp::kShortMargin : (d.native_experts ? prefillp::kMargin : (512ull << 20));
+    const uint64_t margin = std::max(base_margin, floor_b);
+    int plan_t = beside ? prefillp::kShortChunk : tokens;
+    const uint64_t plan_free0 = use_asym ? (free_c[0] + stq_saved(prefillp::kMaxChunk)) : free_b;
+    prefillp::Fit fit = prefillp::plan_chunk(d, plan_free0, margin, plan_t);
     const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
     const bool retained = direct && direct->keeping_for_prompt();
     if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
-        fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+        fit = prefillp::plan_chunk(d, plan_free0, margin, plan_t);
     }
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
+    int cap1_limit = fit.chunk;
+    if (use_asym) {
+        const int64_t past_yl = (int64_t) (g_.n_layers - yl_skip) * (kWindow - 1) + kWindow;
+        int need1 = prefillp::kMinChunk;
+        while (need1 < past_yl && need1 < prefillp::kMaxChunk) need1 *= 2;
+        const prefillp::Fit fit1 = prefillp::plan_chunk(d, free_c[1] + stq_saved(need1), margin, need1, need1);
+        cap1_limit = fit1.chunk > 0 ? fit1.chunk : need1;
+        if (cap1_limit < past_yl) cap1_limit = fit.chunk;   // safety: never smaller than past_yl
+    }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        const int cap1 = use_asym ? std::min(cap, cap1_limit) : cap;
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e, cap1) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+        const int cap_of[2] = {cap, cap1};
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
+            const uint64_t after = prefillp::chunk_bytes(d, cap_of[c], plan_t) - prefillp::workspace_bytes(d, cap_of[c]) + margin;
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            if (use_asym && cap > cap1)
+                basalt::log::info("basalt deepseek41", "asymmetric split prefill: card 0 chunk %d, card 1 chunk %d (skip layer %d)",
+                                  cap, cap1, yl_skip);
             if (short_prompt_) {
                 m_.shared_prefill() = prefill_;
                 holder = this;
