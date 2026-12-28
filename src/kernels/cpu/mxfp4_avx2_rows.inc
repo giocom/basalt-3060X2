@@ -56,8 +56,12 @@ struct alignas(32) TokBuf {
 };
 
 TokBuf* tok_buf() {
-    alignas(32) static thread_local TokBuf buf;
-    return &buf;
+    struct Holder {
+        TokBuf* p = new TokBuf{};
+        ~Holder() { delete p; }
+    };
+    static thread_local Holder h;
+    return h.p;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }

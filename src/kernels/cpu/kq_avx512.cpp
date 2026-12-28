@@ -219,7 +219,13 @@ constexpr size_t kMaxBlocks = (kNativeActBytes > kNativeHBytes ? kNativeActBytes
 struct Sums32 {
     const __m128i* p[kMaxT];
     Sums32(const block_q8_K* const* y, int nt, int nb) {
-        alignas(64) static thread_local int16_t buf[kMaxT][8 * kMaxBlocks];
+        struct alignas(64) Buf { int16_t v[kMaxT][8 * kMaxBlocks]; };
+        struct Holder {
+            Buf* p = new Buf{};
+            ~Holder() { delete p; }
+        };
+        static thread_local Holder h;
+        auto& buf = h.p->v;
         for (int t = 0; t < nt; ++t) {
             p[t] = (const __m128i*) buf[t];
             for (int i = 0; i < nb; ++i) {
