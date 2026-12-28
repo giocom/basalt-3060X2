@@ -268,10 +268,16 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                     self.log_ready_pos = 0
         if failure is not None:
             status = self._abort_start(kill=bool(failure))
+            crashed = status is not None and (status < 0 or status >= 0x80000000)
             if failure:
                 reason = failure
             elif errors := start_errors(log, log_start):
                 reason = "; ".join(dict.fromkeys(errors))
+            elif crashed:
+                last = start_last_line(log, log_start)
+                reason = f"{self._format_exit_status(status)} before it was ready"
+                if last:
+                    reason = f"{reason} (last log: {last})"
             elif last := start_last_line(log, log_start):
                 reason = last
             elif status is not None:

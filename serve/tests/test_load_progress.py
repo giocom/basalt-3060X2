@@ -83,6 +83,20 @@ class StartFailureLog(unittest.TestCase):
             ProcessEngine("basalt", [])
         self.assertEqual(str(cm.exception), "the engine crashed (0xC0000135 STATUS_DLL_NOT_FOUND) before it was ready")
 
+    def test_a_signal_crash_is_not_masked_by_last_log_line(self):
+        import signal
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text("basalt: gpu stack limit: 1632 bytes a thread\n", encoding="utf-8")
+            proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO(), stderr=io.StringIO())
+            proc.wait.return_value = -signal.SIGSEGV
+            with mock.patch("serve.engine.lifeline.popen", return_value=proc),                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None),                     mock.patch("serve.engine.process.start_last_line", return_value="gpu stack limit: 1632 bytes a thread"),                     self.assertRaises(EngineStartError) as cm:
+                ProcessEngine("basalt", [], log=str(log))
+            self.assertEqual(
+                str(cm.exception),
+                "the engine was killed by SIGSEGV before it was ready (last log: gpu stack limit: 1632 bytes a thread)",
+            )
+
     def test_a_failed_reload_says_so_and_raises_engine_died(self):
         eng = mock.Mock(unloaded=True)
         eng.loaded = lambda: False
