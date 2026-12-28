@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -132,17 +133,22 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
     // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
-    const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
-                                              has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
-    const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
-                                              has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+    // All-STQ packs never enter MMQ: size xq1/xq2 to the FP16 slice and gu_ to STQ GEMM + v8 grouped scratch.
+    const size_t xq1_bytes = all_stq_ ? (size_t) kStqChunkRows * n * 2
+                                      : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                                         has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+    const size_t xq2_bytes = all_stq_ ? (size_t) kStqChunkRows * ff * 2
+                                      : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                                         has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
     const size_t xq_tok_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) cap_, g_.n_embd),
                                                  has_iq_ ? iq::act_bytes((int64_t) cap_, g_.n_embd) : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, xq_tok_bytes) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
-    const size_t gu_bytes = R * 2 * ff * 4;
+    const size_t stq_gu_need = std::max<size_t>((size_t) kStqChunkRows * 2 * ff * 4,
+                                                kernels::exl3_expert_scratch_bytes(std::min<int64_t>((int64_t) E, 2048), g_.n_embd, g_.n_ff_exp));
+    const size_t gu_bytes = all_stq_ ? std::min<size_t>(R * 2 * ff * 4, stq_gu_need) : (R * 2 * ff * 4);
     gu_bytes_ = gu_bytes;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
@@ -168,7 +174,17 @@ bool PrefillFfnImpl::init(std::string& err) {
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
              pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
+        const bool alloc_batch_blobs = all_stq_ && !tier_->all_on_main() && stq_v8_max_rows_ >= kStqFusedRows;
         for (int i = 0; i < 2; ++i) {
+            if (alloc_batch_blobs) {
+                void* bb = nullptr;
+                if (cudaMalloc(&bb, kStqBatchExperts * slot_) == cudaSuccess) {
+                    dev_.push_back(bb);
+                    stq_batch_blobs_[i] = (uint8_t*) bb;
+                } else {
+                    cudaGetLastError();
+                }
+            }
             ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
                  dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
                  cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
@@ -431,7 +447,7 @@ bool PrefillFfnImpl::stage_next(int il, std::string& err) {
 }
 
 bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
-            std::string& err) {
+            std::string& err, float* sh_out) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
@@ -497,7 +513,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         ahead_primed_ = false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
             return false;
-        return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err);
+        return routed_stq(il, T, x, staged && ids_x_f16_ready_, w, out, st, err, sh_out);
+    }
+    if (sh_out && !shared(il, T, x, sh_out, stream, err)) return false;
+    if (false) {
     }
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     if (L.bytes != el.blob_bytes) {
@@ -706,25 +725,65 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
+    namespace mxfp8 = basalt::prefill::mxfp8;
+    const bool adapt_dn = ops_ && ops_->adapts_chunk(il, At::Down);
+    const bool mxfp8_all = (gt->type == 46 && up->type == 46 && dn->type == 46 &&
+                            g_.clamp_shexp[(size_t) il] > 0.0f);
+    int sh_rows = kSharedRows;
+    if (mxfp8_all && gu_bytes_ > 0 && nf > 0) {
+        const size_t bufs = adapt_dn ? 3u : 2u;
+        const int fit = (int) (gu_bytes_ / (bufs * (size_t) nf * sizeof(float)));
+        const int cap_sh = std::min(4096, fit & ~255);
+        if (cap_sh > sh_rows) sh_rows = cap_sh;
+    }
     float* sg = gu_;
-    float* su = gu_ + (size_t) kSharedRows * nf;
-    // the three dense products over sub-chunks of kSharedRows tokens
-    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
-        const int nc = std::min(kSharedRows, T - t0);
-        const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
-        if (ops_) {
-            ops_->adapt_chunk(il, At::Gate, x + (size_t) t0 * n, sg, nc, stream);
-            ops_->adapt_chunk(il, At::Up, x + (size_t) t0 * n, su, nc, stream);
+    float* su = gu_ + (size_t) sh_rows * nf;
+    // the three dense products over sub-chunks of sh_rows tokens
+    for (int t0 = 0; t0 < T; t0 += sh_rows) {
+        const int nc = std::min(sh_rows, T - t0);
+        const float* xt = x + (size_t) t0 * n;
+        if (mxfp8_all &&
+            mxfp8::dense_pair_f32_sm86((const uint8_t*) gt->ptr, nf, sg, nf,
+                                       (const uint8_t*) up->ptr, nf, su, nf,
+                                       n, xt, nc, n, stream)) {
+            if (ops_) {
+                ops_->adapt_chunk(il, At::Gate, xt, sg, nc, stream);
+                ops_->adapt_chunk(il, At::Up, xt, su, nc, stream);
+            }
+            if (!mxfp8::swiglu_clamped_dense_f32_sm86((const uint8_t*) dn->ptr, n, nf, sg, su,
+                                                      g_.clamp_shexp[(size_t) il], nc, out + (size_t) t0 * n, n,
+                                                      stream)) {
+                for (int st0 = 0; st0 < nc; st0 += kSharedRows) {
+                    const int snc = std::min(kSharedRows, nc - st0);
+                    const int32_t b[2] = {0, snc};
+                    put_words(b, sbnd_, 2, stream);
+                    mmq::swiglu_clamped_quantize(sg + (size_t) st0 * nf, su + (size_t) st0 * nf, xq2_, dn->type, snc, nf,
+                                                 g_.clamp_shexp[(size_t) il], stream);
+                    dense(dn, n, nf, xq2_, snc, out + (size_t) (t0 + st0) * n, stream);
+                }
+            }
+        } else {
+            // Fallback for non-MXFP8 or sm_100+: cap each step to kSharedRows so xq1_/xq2_ never overflow.
+            for (int st0 = 0; st0 < nc; st0 += kSharedRows) {
+                const int snc = std::min(kSharedRows, nc - st0);
+                const float* sxt = xt + (size_t) st0 * n;
+                const int32_t b[2] = {0, snc};
+                put_words(b, sbnd_, 2, stream);
+                mmq::quantize(sxt, nullptr, xq1_, gt->type, n, n, snc, stream);
+                dense(gt, nf, n, xq1_, snc, sg + (size_t) st0 * nf, stream);
+                if (up->type != gt->type) mmq::quantize(sxt, nullptr, xq1_, up->type, n, n, snc, stream);
+                dense(up, nf, n, xq1_, snc, su + (size_t) st0 * nf, stream);
+                if (ops_) {
+                    ops_->adapt_chunk(il, At::Gate, sxt, sg + (size_t) st0 * nf, snc, stream);
+                    ops_->adapt_chunk(il, At::Up, sxt, su + (size_t) st0 * nf, snc, stream);
+                }
+                mmq::swiglu_clamped_quantize(sg + (size_t) st0 * nf, su + (size_t) st0 * nf, xq2_, dn->type, snc, nf,
+                                             g_.clamp_shexp[(size_t) il], stream);
+                dense(dn, n, nf, xq2_, snc, out + (size_t) (t0 + st0) * n, stream);
+            }
         }
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
-        if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
-            float* h = su + (size_t) kSharedRows * nf;
+        if (adapt_dn) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
+            float* h = su + (size_t) sh_rows * nf;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
             ops_->adapt_chunk(il, At::Down, h, out + (size_t) t0 * n, nc, stream);
         }
@@ -782,7 +841,7 @@ void PrefillFfnImpl::dense(const DevTensor* w, int rows, int cols, const void* x
     p.n = 1;
     p.xq = xq;
     p.bounds = sbnd_;
-    p.ids = ident_;
+    p.ids = (w->type == 46) ? nullptr : ident_;
     p.total_rows = nc;
     p.max_rows = nc;
     p.dst = dst;

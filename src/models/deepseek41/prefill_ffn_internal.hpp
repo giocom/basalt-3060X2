@@ -119,7 +119,7 @@ public:
     void chunk_layers(const std::vector<int>& tokens) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
-                std::string& err) override;
+                std::string& err, float* sh_out = nullptr) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
@@ -130,7 +130,7 @@ private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
-                    cudaStream_t st, std::string& err);
+                    cudaStream_t st, std::string& err, float* sh_out = nullptr);
 
     struct Share {
         CpuRows cpu;
@@ -305,6 +305,8 @@ private:
     cublasHandle_t blas_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
+    uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
+    static constexpr size_t kStqBatchExperts = 16;
     cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
     void* stq_fused_scr_ = nullptr;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;

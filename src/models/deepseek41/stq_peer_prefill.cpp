@@ -539,16 +539,20 @@ struct StqPeerPrefill::Impl {
             if (!ok) return;
             tok_off += e.n;
         }
-        // the activations are free once the products have run; the peer's row copy completes the layer
-        if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;
+        // the activations are free once the products have run; in reduce_out mode reuse d_x_ as the FP16 staging
+        // buffer for d_acc_ to halve P2P return volume (zero extra VRAM) and hold x_free_ev_ until the copy finishes.
         if (job.reduce_out) {
+            cast_f32_to_f16(d_acc_, (uint16_t*) d_x_, (int64_t) job.n_tokens * (int64_t) n, comp_st_);
+            if (!ck(cudaEventRecord(acc_free_ev_, comp_st_), "record acc_free")) return;
             if (!ck(cudaEventRecord(out_ready_ev_[0], comp_st_), "record acc_ready")) return;
             if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[0], 0), "out wait acc")) return;
-            if (!ck(cudaMemcpyPeerAsync(job.dst_main, main_device, d_acc_, peer_device,
-                                        (size_t) job.n_tokens * (size_t) n * sizeof(float), out_st_),
-                    "copy acc to main"))
+            if (!ck(cudaMemcpyPeerAsync(job.dst_main, main_device, d_x_, peer_device,
+                                        (size_t) job.n_tokens * (size_t) n * sizeof(uint16_t), out_st_),
+                    "copy acc_f16 to main"))
                 return;
-            if (!ck(cudaEventRecord(acc_free_ev_, out_st_), "record acc_free")) return;
+            if (!ck(cudaEventRecord(x_free_ev_, out_st_), "record x_free")) return;
+        } else {
+            if (!ck(cudaEventRecord(x_free_ev_, comp_st_), "record x_free")) return;
         }
         if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
     }
@@ -678,7 +682,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     m->job_.x_f16_main = x_f16_main;
     m->job_.w_main = w_main;
     m->job_.w_len = w_len;
-    m->job_.use_f16_x = m->fp16_x_only_ || (x_f16_main != nullptr && !any_fused);
+    m->job_.use_f16_x = m->fp16_x_only_ || (x_f16_main != nullptr && (reduce_out || !any_fused));
     m->job_.reduce_out = reduce_out;
     m->job_.dst_main = dst_main;
     m->job_.main_stream = main_stream;

@@ -13,6 +13,7 @@
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -248,7 +249,7 @@ private:
         p.n = 1;
         p.xq = xq;
         p.bounds = bounds_;
-        p.ids = ident_;
+        p.ids = (w->type == 46) ? nullptr : ident_;
         p.total_rows = S;
         p.max_rows = S;
         p.dst = dst;
@@ -265,14 +266,39 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
-        if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        namespace mxfp8 = basalt::prefill::mxfp8;
+        if (wkv->type == 46 && qa->type == 46 &&
+            mxfp8::dense_pair_f32_sm86((const uint8_t*) wkv->ptr, kLatent, kvraw_, kLatent,
+                                       (const uint8_t*) qa->ptr, kAttnQRank, qr_, kAttnQRank,
+                                       kAttnEmbd, x, S, kAttnEmbd, stream)) {
+        } else {
+            bool x_quantized = false;
+            if (wkv->type == 46 &&
+                mxfp8::dense_f32_sm86((const uint8_t*) wkv->ptr, kLatent, kAttnEmbd, x, S, kAttnEmbd, kvraw_, kLatent,
+                                      stream)) {
+            } else {
+                mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
+                gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+                x_quantized = true;
+            }
+            if (qa->type == 46 &&
+                mxfp8::dense_f32_sm86((const uint8_t*) qa->ptr, kAttnQRank, kAttnEmbd, x, S, kAttnEmbd, qr_, kAttnQRank,
+                                      stream)) {
+            } else {
+                if (!x_quantized || qa->type != wkv->type)
+                    mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
+                gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+            }
+        }
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (qb->type == 46 &&
+            mxfp8::dense_f32_sm86((const uint8_t*) qb->ptr, kAttnHeads * kAttnHeadDim, kAttnQRank, qr_, S, kAttnQRank,
+                                  q_, kAttnHeads * kAttnHeadDim, stream)) {
+        } else {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         adapt(il, {{At::Qb, q_}}, qr_, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
@@ -286,25 +312,37 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
+        namespace mxfp8 = basalt::prefill::mxfp8;
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        const size_t oa_stride = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+        if (oa->type == 46 &&
+            mxfp8::grouped_strided_f32_sm86((const uint8_t*) oa->ptr, oa_stride, kAttnGroups, kAttnOutRank,
+                                            kAttnGroupIn, attn_, S, oa_, kAttnGroups * kAttnOutRank, stream)) {
+        } else {
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = oa_stride;
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
+        if (ob->type == 46 &&
+            mxfp8::dense_f32_sm86((const uint8_t*) ob->ptr, kAttnEmbd, kAttnGroups * kAttnOutRank, oa_, S,
+                                  kAttnGroups * kAttnOutRank, out, kAttnEmbd, stream)) {
+        } else {
+            mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+            gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        }
         adapt(il, {{At::Out, out}}, oa_, S, stream);
         adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
