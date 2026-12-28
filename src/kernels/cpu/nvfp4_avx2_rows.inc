@@ -60,8 +60,12 @@ struct alignas(32) TokBuf {
 };
 
 TokBuf* tok_buf() {
-    alignas(32) static thread_local TokBuf buf;
-    return &buf;
+    struct Holder {
+        TokBuf* p = new TokBuf{};
+        ~Holder() { delete p; }
+    };
+    static thread_local Holder h;
+    return h.p;
 }
 
 inline __m256 pair_bcast(float a, float b) {

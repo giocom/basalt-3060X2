@@ -42,8 +42,13 @@ struct alignas(16) TokQuad {
 };
 
 TokQuad* tok_buf() {
-    alignas(16) static thread_local TokQuad buf[kMaxT * kMaxN / (4 * QK_MXFP4)];
-    return buf;
+    struct alignas(16) Buf { TokQuad v[kMaxT * kMaxN / (4 * QK_MXFP4)]; };
+    struct Holder {
+        Buf* p = new Buf{};
+        ~Holder() { delete p; }
+    };
+    static thread_local Holder h;
+    return h.p->v;
 }
 
 template <int NT>

@@ -402,7 +402,12 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
         basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
         core::end_engine(1);
     }
-    static thread_local Maps maps;
+    struct Holder {
+        Maps* p = new Maps{};
+        ~Holder() { delete p; }
+    };
+    static thread_local Holder h;
+    Maps& maps = *h.p;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
     for (int j = 0; j < a.n; ++j) {
         if (a.blob[j] == nullptr) {

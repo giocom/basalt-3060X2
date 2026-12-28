@@ -56,8 +56,13 @@ struct alignas(64) TokPair512 {
 };
 
 TokPair512* tok_buf() {
-    alignas(64) static thread_local TokPair512 buf[kMaxT * kMaxN / 64];
-    return buf;
+    struct alignas(64) Buf { TokPair512 v[kMaxT * kMaxN / 64]; };
+    struct Holder {
+        Buf* p = new Buf{};
+        ~Holder() { delete p; }
+    };
+    static thread_local Holder h;
+    return h.p->v;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }

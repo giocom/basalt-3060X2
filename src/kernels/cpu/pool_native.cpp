@@ -34,17 +34,22 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     for (int t = 0; have_act && t < j.nt; ++t) have_act = j.act[t] != nullptr;
     if (have_act) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then the layer's SwiGLU
-        thread_local float gbuf[MAXT][kNativeMaxFF], ubuf[MAXT][kNativeMaxFF];
+        struct NativeGuBuf { float g[MAXT][kNativeMaxFF], u[MAXT][kNativeMaxFF]; };
+        struct Holder {
+            NativeGuBuf* p = new NativeGuBuf{};
+            ~Holder() { delete p; }
+        };
+        static thread_local Holder h;
         float* gp[MAXT];
         float* up[MAXT];
-        for (int t = 0; t < j.nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        for (int t = 0; t < j.nt; ++t) { gp[t] = h.p->g[t]; up[t] = h.p->u[t]; }
         const int nbk = (int) (jf.n_embd / 64);
         q2_rows_any(j.blob, jf.gu_row, nbk, j.act, j.nt, gp, r0, r1);
         q2_rows_any(j.blob + jf.up_off, jf.gu_row, nbk, j.act, j.nt, up, r0, r1);
         const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
-                sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
+                sb.ff[t][r] = swiglu(glu, h.p->g[t][r], h.p->u[t][r]);
         return;
     }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
