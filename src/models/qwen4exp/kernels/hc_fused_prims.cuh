@@ -16,9 +16,15 @@ namespace {
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+__device__ __forceinline__ void mbar_init_nofence(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_init_fence() {
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+    mbar_init_nofence(bar, count);
+    mbar_init_fence();
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
@@ -58,6 +64,8 @@ __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 
     }
 }
 #else
+__device__ __forceinline__ void mbar_init_nofence(uint64_t*, unsigned) {}
+__device__ __forceinline__ void mbar_init_fence() {}
 __device__ __forceinline__ void mbar_init(uint64_t*, unsigned) {}
 __device__ __forceinline__ void mbar_expect_tx(uint64_t*, unsigned) {}
 __device__ __forceinline__ void mbar_wait(uint64_t*, unsigned) {}

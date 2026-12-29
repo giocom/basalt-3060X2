@@ -102,11 +102,19 @@ bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
     return l >= lb && l < le;
 }
 // queue the copy's reads into `at` and register it with hc_fp8 (keyed by its codes)
-void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
+bool fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, std::string& err) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "hc_fp8: cannot query current CUDA device";
+        return false;
+    }
+    if (!basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)))) {
+        err = "hc_fp8: no VRAM for the reads' scratch on CUDA" + std::to_string(dev);
+        return false;
+    }
     LoadItem it;
-    it.file = reads.file(c.path);
+    it.file = reads.file(c.path, c.file);
     it.off = c.codes;
     it.bytes = (uint64_t) c.rows * c.cols;
     it.dev = at;
@@ -116,7 +124,7 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     it.bytes = (uint64_t) c.rows * 2;
     it.dev = at + fp8_codes_room(c);
     reads.add(it);
-    basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
+    return true;
 }
 }  // namespace
 
@@ -178,7 +186,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
         uint8_t* codes = nullptr;
         if (fp8_held(name, lb, le)) {
             codes = at;
-            fp8_read_into(c, codes, reads);
+            if (!fp8_read_into(c, codes, reads, err)) return false;
             at += fp8_room(c);
         }
         if (!wt.add_fp8(name, c.cols, c.rows, codes, codes ? codes + fp8_codes_room(c) : nullptr)) {
@@ -209,11 +217,15 @@ const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPla
     return (const uint8_t*) key;
 #else
     uint8_t* at = nullptr;
-    if (cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
-        cudaGetLastError();
+    if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-    fp8_read_into(*c, at, reads);
+    std::string ignored;
+    if (!fp8_read_into(*c, at, reads, ignored)) {
+        (void) cudaFree(at);
+        return nullptr;
+    }
     return at;
 #endif
 }
