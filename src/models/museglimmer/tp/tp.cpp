@@ -31,9 +31,7 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kTpCardSlack = 64 * kMiB;
 
 uint64_t tp_main_reserve(const model::LoadRequest& req) {
