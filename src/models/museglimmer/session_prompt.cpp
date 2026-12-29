@@ -94,7 +94,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool kv_only = at + n < end;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
-                else if (m_.tp()) tp_prompt(r.tokens + t0, nullptr, n, at);
+                else if (m_.tp()) tp_prompt(r.tokens + t0, nullptr, n, at, pics);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);

@@ -514,17 +514,21 @@ bool Session::tp_window(int rows, int head, float* logits, uint64_t shape, bool 
     return true;
 }
 
-void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int64_t pos0) {
+void Session::tp_prompt(const int32_t* tokens, const float* rows_in, int n, int64_t pos0,
+                        std::span<const PromptPath::PictureRows> pics) {
     TpShared& tp = *sh_->tp;
     PromptPath& p0 = sh_->prompt;
     PromptPath& p1 = tp.sh->prompt;
     tp.refresh_prompt_ptrs(p0, p1);
     const int E = g_.n_embd;
 
-    // Step 1: Rank 0 embeds tokens (or picture rows) and copies x_rows + pos to Rank 1
+    // Step 1: Rank 0 embeds tokens (or picture rows), overlays inline picture embeddings, and copies x_rows + pos to Rank 1
     {
         const core::OnDevice on(m_.device_of(0));
         const int32_t* pos0_d = tokens ? p0.embed(tokens, n, pos0, stream_) : p0.embed_rows(rows_in, n, pos0, stream_);
+        for (const PromptPath::PictureRows& p : pics)
+            cudaMemcpyAsync(p0.x_rows() + (size_t) p.at * E, p.rows, (size_t) p.n * E * sizeof(float),
+                            cudaMemcpyHostToDevice, stream_);
         if (tp.link == TpLink::P2P) {
             cudaMemcpyPeerAsync(p1.x_rows(), tp.devs[1], p0.x_rows(), tp.devs[0], (size_t) n * E * sizeof(float), stream_);
             cudaMemcpyPeerAsync(p1.pos_rows(), tp.devs[1], pos0_d, tp.devs[0], (size_t) n * sizeof(int32_t), stream_);

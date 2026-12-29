@@ -366,7 +366,7 @@ private:
     void tp_layers(int rank, Shared& x, int rows, cudaStream_t st, bool tree);
     void tp_rank_body(int rank, int rows, int head, float* logits, bool tree);
     bool tp_window(int rows, int head, float* logits, uint64_t shape, bool tree, std::string& err);
-    void tp_prompt(const int32_t* tokens, const float* rows_in, int n, int64_t pos0);
+    void tp_prompt(const int32_t* tokens, const float* rows_in, int n, int64_t pos0, std::span<const PromptPath::PictureRows> pics = {});
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
