@@ -52,6 +52,10 @@ int main() {
         check(summary.find("avx2=" + std::to_string((int) avx2)) != std::string::npos, "auto: summary avx2 matches probe");
         check(summary.find("avx512=" + std::to_string((int) avx512)) != std::string::npos,
               "auto: summary avx512 matches probe");
+        if (want.empty() || want == "auto" || want == "native") {
+            check(summary.find("BASALT_CPU_ISA=auto") != std::string::npos, "auto: summary prints BASALT_CPU_ISA=auto");
+            check(summary.find("unrecognised") == std::string::npos, "auto: summary does not flag auto as unrecognised");
+        }
         check(summary.find(cpu::cpu_name()) != std::string::npos, "auto: summary names the CPU");
     }
     std::printf("cpu_isa_override_test (%s): %d failures\n", want.empty() ? "auto" : want.c_str(), failures);

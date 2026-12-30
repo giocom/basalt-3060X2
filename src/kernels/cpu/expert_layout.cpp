@@ -56,20 +56,21 @@ void expert_layout_none(int64_t n_layers) {
 
 // BASALT_CPU_ISA: force the dispatch rung below what the host has, so the AVX1/AVX2 (and scalar) paths can be
 // exercised -- parity-tested and profiled -- on an AVX-512 host. It can only lower the rung, never raise it:
-// every probe still checks the real CPUID features underneath the cap. Kinds: 0 auto, 1 scalar, 2 avx1,
-// 3 avx2 (no VNNI, no AVX-512), 4 avx2vnni (AVX2 + VNNI, no AVX-512), 5 avx512 (auto).
+// every probe still checks the real CPUID features underneath the cap. Kinds: -1 unrecognised (auto), 0 auto (unset/auto/native), 1 scalar, 2 avx1,
+// 3 avx2 (no VNNI, no AVX-512), 4 avx2vnni (AVX2 + VNNI, no AVX-512), 5 avx512.
 static int isa_forced_kind() {
     static const int kind = [] {
         const char* env = std::getenv("BASALT_CPU_ISA");
         if (!env || !*env) return 0;
         std::string v(env);
         for (char& c : v) c = (char) std::tolower((unsigned char) c);
+        if (v == "auto" || v == "native") return 0;
         if (v == "scalar" || v == "sse4.2" || v == "sse42") return 1;
         if (v == "avx1" || v == "avx") return 2;
         if (v == "avx2") return 3;
         if (v == "avx2vnni" || v == "avx-vnni") return 4;
-        if (v == "avx512" || v == "auto" || v == "native") return 5;
-        return 0;   // unrecognised: auto (cpu_isa_summary names the bad value)
+        if (v == "avx512") return 5;
+        return -1;   // unrecognised: auto (cpu_isa_summary names the bad value)
     }();
     return kind;
 }
@@ -278,7 +279,7 @@ std::string cpu_isa_summary() {
                   (int) cpu_avx2_ok(), (int) cpu_avxvnni_ok(), (int) cpu_avxvnni_int8_ok(), (int) cpu_bmi2_fast_ok(),
                   (int) cpu_avx1_ok(), (int) cpu_neon_ok());
     std::string out(buf);
-    if (isa_forced_kind() == 0) {   // an override was spelled but not recognised: say so instead of lying "auto"
+    if (isa_forced_kind() < 0) {   // an override was spelled but not recognised: say so instead of lying "auto"
         const char* env = std::getenv("BASALT_CPU_ISA");
         if (env && *env) out += std::string(" (BASALT_CPU_ISA='") + env + "' unrecognised, treated as auto)";
     }
