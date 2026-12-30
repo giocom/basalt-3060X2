@@ -469,7 +469,19 @@ if(BUILD_TESTING)
   add_executable(native_down_single_token_test tests/kernels/cpu/native_down_single_token_test.cpp)
   target_link_libraries(native_down_single_token_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME native_down_single_token_test COMMAND native_down_single_token_test --parity-only)
-  set_tests_properties(native_down_single_token_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  # BASALT_CPU_ISA=avx2 so the test runs (instead of skipping) on AVX-512/VNNI hosts too: it is the only
+  # coverage of the AVX2-no-VNNI single-token dispatch.
+  set_tests_properties(native_down_single_token_test PROPERTIES ENVIRONMENT "BASALT_CPU_ISA=avx2"
+                                                               SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  # BASALT_CPU_ISA forcing: one binary per rung (it reads the environment once), so the AVX1/AVX2/scalar
+  # dispatch branches are exercised on whatever host CI gives us, AVX-512 included.
+  add_executable(cpu_isa_override_test tests/kernels/cpu/cpu_isa_override_test.cpp)
+  target_link_libraries(cpu_isa_override_test PRIVATE kernels_cpu)
+  foreach(_isa scalar avx1 avx2 avx2vnni bogus auto)
+    basalt_cpu_test(NAME cpu_isa_override_${_isa} COMMAND cpu_isa_override_test)
+    set_tests_properties(cpu_isa_override_${_isa} PROPERTIES ENVIRONMENT "BASALT_CPU_ISA=${_isa}"
+                                                               SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  endforeach()
   # the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
   add_executable(iq_avx512_test tests/kernels/cpu/iq_avx512_test.cpp)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)

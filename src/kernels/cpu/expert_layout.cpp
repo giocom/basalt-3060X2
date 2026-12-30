@@ -4,6 +4,7 @@
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,7 +54,46 @@ void expert_layout_none(int64_t n_layers) {
     g_layout = std::move(L);
 }
 
-int cpu_isa_cap() { return 3; }   // no cap
+// BASALT_CPU_ISA: force the dispatch rung below what the host has, so the AVX1/AVX2 (and scalar) paths can be
+// exercised -- parity-tested and profiled -- on an AVX-512 host. It can only lower the rung, never raise it:
+// every probe still checks the real CPUID features underneath the cap. Kinds: 0 auto, 1 scalar, 2 avx1,
+// 3 avx2 (no VNNI, no AVX-512), 4 avx2vnni (AVX2 + VNNI, no AVX-512), 5 avx512 (auto).
+static int isa_forced_kind() {
+    static const int kind = [] {
+        const char* env = std::getenv("BASALT_CPU_ISA");
+        if (!env || !*env) return 0;
+        std::string v(env);
+        for (char& c : v) c = (char) std::tolower((unsigned char) c);
+        if (v == "scalar" || v == "sse4.2" || v == "sse42") return 1;
+        if (v == "avx1" || v == "avx") return 2;
+        if (v == "avx2") return 3;
+        if (v == "avx2vnni" || v == "avx-vnni") return 4;
+        if (v == "avx512" || v == "auto" || v == "native") return 5;
+        return 0;   // unrecognised: auto (cpu_isa_summary names the bad value)
+    }();
+    return kind;
+}
+
+static const char* isa_forced_name() {
+    switch (isa_forced_kind()) {
+        case 1: return "scalar";
+        case 2: return "avx1";
+        case 3: return "avx2";
+        case 4: return "avx2vnni";
+        case 5: return "avx512";
+        default: return "auto";
+    }
+}
+
+int cpu_isa_cap() {
+    switch (isa_forced_kind()) {
+        case 1: return 0;
+        case 2: return 1;
+        case 3:
+        case 4: return 2;
+        default: return 3;   // no cap
+    }
+}
 
 bool cpu_avx512_ok() {
     static const bool ok = [] {
@@ -131,6 +171,7 @@ bool cpu_avx512_novbmi_ok() {
 
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
+        if (isa_forced_kind() == 3) return false;   // BASALT_CPU_ISA=avx2: exercise the no-VNNI rung
         if (!cpu_avx2_ok()) return false;
         unsigned r[4] = {0, 0, 0, 0};
         platform::cpuid(0, 0, r);
@@ -173,6 +214,7 @@ bool cpu_bmi2_fast_ok() {
 
 bool cpu_avxvnni_int8_ok() {
     static const bool ok = [] {
+        if (isa_forced_kind() == 3) return false;   // BASALT_CPU_ISA=avx2: exercise the no-VNNI rung
         if (!cpu_avx2_ok()) return false;
         unsigned r[4] = {0, 0, 0, 0};
         platform::cpuid(0, 0, r);
@@ -225,6 +267,22 @@ std::string cpu_name() {
     std::string name(s);
     const size_t b0 = name.find_first_not_of(' '), b1 = name.find_last_not_of(' ');
     return b0 == std::string::npos ? std::string("unknown") : name.substr(b0, b1 - b0 + 1);
+}
+
+std::string cpu_isa_summary() {
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "cpu %s | BASALT_CPU_ISA=%s | avx512=%d avx512_novbmi=%d avx2=%d avxvnni=%d avxvnni_int8=%d "
+                  "bmi2fast=%d avx1=%d neon=%d",
+                  cpu_name().c_str(), isa_forced_name(), (int) cpu_avx512_ok(), (int) cpu_avx512_novbmi_ok(),
+                  (int) cpu_avx2_ok(), (int) cpu_avxvnni_ok(), (int) cpu_avxvnni_int8_ok(), (int) cpu_bmi2_fast_ok(),
+                  (int) cpu_avx1_ok(), (int) cpu_neon_ok());
+    std::string out(buf);
+    if (isa_forced_kind() == 0) {   // an override was spelled but not recognised: say so instead of lying "auto"
+        const char* env = std::getenv("BASALT_CPU_ISA");
+        if (env && *env) out += std::string(" (BASALT_CPU_ISA='") + env + "' unrecognised, treated as auto)";
+    }
+    return out;
 }
 
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,

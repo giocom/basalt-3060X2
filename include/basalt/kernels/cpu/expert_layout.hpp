@@ -84,8 +84,14 @@ bool cpu_bmi2_fast_ok();
 bool cpu_avxvnni_int8_ok();
 /// Whether this CPU (and its OS) runs AVX (Sandy Bridge and newer): the AVX1 router dot (kq_avx1.cpp).
 bool cpu_avx1_ok();
-/// The cap on the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2); always 3.
+/// The cap on the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2). 3 unless BASALT_CPU_ISA forces a
+/// lower rung (see cpu_isa_summary).
 int cpu_isa_cap();
+/// One line naming the CPU and the ISA rung every probe above selected, for the startup log: which rung is
+/// running is otherwise invisible until a kernel is profiled. BASALT_CPU_ISA may force the rung for testing
+/// on a more capable host: scalar, avx1, avx2 (AVX2, no VNNI, no AVX-512), avx2vnni (AVX2 + VNNI, no AVX-512),
+/// avx512 / auto (the CPU's own features, the default). An unrecognised value behaves as auto.
+std::string cpu_isa_summary();
 /// Whether this CPU runs the Arm64 kernels: NEON with the Armv8.2 dot product. False on x86-64.
 bool cpu_neon_ok();
 /// Whether this CPU runs the engine's CPU expert kernels at all: AVX2 on x86-64, the NEON dot product on Arm64.

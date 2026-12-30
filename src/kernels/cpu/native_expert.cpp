@@ -86,6 +86,8 @@ bool kq256_kquant(int type) noexcept {
 
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool avxvnni_int8) noexcept {
     if (!avx2 || nt <= 0) return false;
+    // nt=1 (plain decode) stays on the ggml dot below: the 256-bit rows earn their keep by unpacking each
+    // weight block once for several tokens, and at one token there is no amortisation to gain.
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512 && (nt >= 2 || avxvnni || avxvnni_int8);
     if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return !avx512;   // kq512_rows takes them there
@@ -570,6 +572,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
+    static const bool bmi2fast = cpu_bmi2_fast_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
@@ -581,11 +584,16 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
-    // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels.
-    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1.
+    // On AVX2 without VNNI, single-token down rows by measured win over the ggml dot at nt=1 (iq_avx2_test
+    // --bench, 5120x2304): IQ1_S below; IQ3_S and IQ4_XS win on the base 256-bit build too, while IQ2_XXS,
+    // IQ2_XS and IQ3_XXS win only on the BMI2 build iq_exact_256_rows selects at nt=1 on a bmi2fast CPU (the
+    // base build loses to the ggml dot for those three). IQ2_S loses on both builds and IQ1_M has no measured
+    // nt=1 AVX2 win, so both remain on the ggml dot path at nt=1.
     const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
-    const bool single_token_iq256 = nt == 1 && !avxvnni &&
-        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
+    const bool single_token_iq256 = nt == 1 && !avxvnni && !avx512 && avx2 && iq256_supported(f.d_type) &&
+        (f.d_type == GGML_TYPE_IQ3_S || f.d_type == GGML_TYPE_IQ4_XS ||
+         (bmi2fast && (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS ||
+                       f.d_type == GGML_TYPE_IQ3_XXS)));
     // Multi-token K-quant, IQ4_XS, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (const KqRows kq = kq_rows_for(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         kq(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);

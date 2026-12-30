@@ -378,6 +378,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                      basalt::platform::kArm64 ? "NEON with the Armv8.2 dot product" : "AVX2 with FMA and F16C");
         return 2;
     }
+    // Which CPU ISA rung the expert kernels will run (relevant on AVX2-only hosts such as Broadwell Xeons,
+    // and when BASALT_CPU_ISA forces a lower rung for testing).
+    basalt::log::info("basalt generate", "%s", basalt::kernels::cpu::cpu_isa_summary().c_str());
 
     std::string err;
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
