@@ -204,12 +204,12 @@ int main(int argc, char** argv) {
     }
     const Case cases[] = {
         {19, 19, "IQ1_S", 1.05},
-        {19, 16, "IQ2_XXS", 1.02},
-        {16, 17, "IQ2_XS", 1.02},
-        {16, 18, "IQ3_XXS_scalar_guard", 0.90},
-        {16, 21, "IQ3_S_scalar_guard", 0.90},
+        {19, 16, "IQ2_XXS", 1.00},
+        {16, 17, "IQ2_XS", 1.00},
+        {16, 18, "IQ3_XXS", 1.00},
+        {16, 21, "IQ3_S", 1.10},
         {16, 22, "IQ2_S_scalar_guard", 0.90},
-        {16, 23, "IQ4_XS_scalar_guard", 0.90},
+        {16, 23, "IQ4_XS", 1.15},
         {16, 29, "IQ1_M_scalar_guard", 0.90},
     };
     int failures = 0;

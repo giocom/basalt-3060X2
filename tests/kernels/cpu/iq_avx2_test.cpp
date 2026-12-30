@@ -554,7 +554,7 @@ int main(int argc, char** argv) {
             fill(dblob, type, 1700 + (uint64_t) type, 0);
             std::vector<std::vector<uint8_t>> acts(6, std::vector<uint8_t>(cpu::kNativeHBytes));
             for (int t = 0; t < 6; ++t) cpu::quantize_q8_K_avx2(hq_src.data(), acts[(size_t) t].data(), kBenchCols);
-            for (int nt : {2, 4, 6}) {
+            for (int nt : {1, 2, 4, 6}) {
                 const void* hp2[6];
                 std::vector<std::vector<float>> out2(nt, std::vector<float>(kBenchRows));
                 float* op2[6];
@@ -567,14 +567,18 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < nt; ++t) tr->vec_dot(kBenchCols, &op2[t][row], 0, dr, 0, hp2[t], 0, 1);
                     }
                 const double ggml_us = (now_ms() - t0) * 1e3 / reps;
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                for (int v = 0; v < rungs; ++v) {
+                    const bool use_vnni = vnni && v == 1;
+                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
+                                                                               : cpu::iq_exact_256_rows_bmi2;
+                    const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
                     fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
                     t0 = now_ms();
                     for (int r = 0; r < reps; ++r) fn(type, dblob.data(), df.d_row, kBenchCols, hp2, nt, op2, 0, kBenchRows);
                     const double us = (now_ms() - t0) * 1e3 / reps;
                     std::printf("  bench down type %2d (%dx%d) nt=%d %s: ggml %7.1f us, exact %7.1f us (%.2fx, %.2f GB/s)\n",
-                                type, kBenchRows, kBenchCols, nt, v ? "vnni" : "base", ggml_us, us, ggml_us / us,
+                                type, kBenchRows, kBenchCols, nt, tag, ggml_us, us, ggml_us / us,
                                 (double) dblob.size() / us / 1e3);
                 }
             }
