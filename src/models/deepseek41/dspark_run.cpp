@@ -71,6 +71,12 @@ void DsparkDrafter::Impl::run_body() {
         hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
+        if (s.router_all) {
+            RouterArgs all = ra;
+            all.n_expert = kExperts;
+            router(normed, s.router_all, s.bias_all, kT, all, want_logits, want_ids, want_w, st);
+            copy_words(want_ids, d_want + (size_t) l * kT * kUsed, kT * kUsed, st);
+        }
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
@@ -95,6 +101,147 @@ void DsparkDrafter::Impl::run_body() {
     }
     // collapse with the last FFN's pre-mix (no head mix), norm
     hc_pre_rms_norm(x, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, hcout, normed, st);
+}
+
+void DsparkDrafter::Impl::swap_issue_h2d_locked() {
+    if (!swap_read_ready) return;
+    swap_read_ready = false;
+    core::OnDevice on(device);
+    const int l = swap_req_stage, slot = swap_req_slot, expert = swap_req_expert;
+    Stage& s = stage[l];
+    void* to[3] = {s.gate_exps.p, s.up_exps.p, s.down_exps.p};
+    uint64_t pin_off = 0;
+    bool ok = true;
+    for (int k = 0; k < 3 && ok; ++k) {
+        ok = cudaMemcpyAsync((uint8_t*) to[k] + (size_t) slot * piece_bytes[k],
+                             swap_pin + pin_off, (size_t) piece_bytes[k],
+                             cudaMemcpyHostToDevice, swap_st) == cudaSuccess;
+        pin_off += piece_bytes[k];
+    }
+    if (ok)
+        ok = cudaMemcpyAsync(s.router + (size_t) slot * kN, s.router_all + (size_t) expert * kN,
+                             (size_t) kN * sizeof(float), cudaMemcpyDeviceToDevice, swap_st) == cudaSuccess &&
+             cudaMemcpyAsync(s.router_bias + slot, s.bias_all + expert,
+                             sizeof(float), cudaMemcpyDeviceToDevice, swap_st) == cudaSuccess &&
+             cudaEventRecord(swap_ev, swap_st) == cudaSuccess;
+    if (ok) {
+        (void) cudaStreamQuery(swap_st);
+        held[l][(size_t) slot] = expert;
+        swap_has_ev = true;
+        ++swaps;
+    } else {
+        (void) cudaGetLastError();
+        swap_failed = true;
+        basalt::log::warn("basalt deepseek41", "drafter: adaptive expert swap H2D failed; keeping current experts");
+    }
+}
+
+void DsparkDrafter::Impl::swap_worker_loop() {
+    cudaSetDevice(device);
+    for (;;) {
+        int l = -1, expert = 0;
+        {
+            std::unique_lock<std::mutex> lk(swap_mu);
+            swap_cv.wait(lk, [&] { return swap_stop || swap_busy; });
+            if (swap_stop) return;
+            l = swap_req_stage;
+            expert = swap_req_expert;
+        }
+        bool ok = true;
+        uint64_t pin_off = 0;
+        for (int k = 0; k < 3; ++k) {
+            if (!platform::pread_all(swap_fd, swap_pin + pin_off, piece_bytes[k],
+                                     piece_at[l][k] + (uint64_t) expert * piece_bytes[k])) {
+                ok = false;
+                break;
+            }
+            pin_off += piece_bytes[k];
+        }
+        {
+            std::lock_guard<std::mutex> lk(swap_mu);
+            if (ok) {
+                swap_read_ready = true;
+                // On single-card setups there is no split idle window; submit H2D immediately.
+                // On split_head (2-GPU split), hold H2D until kick_swap_h2d() fires at the card 0 -> card 1 handoff
+                // so the 18 MiB copy runs on card 0's idle PCIe link with zero contention against L0..19 fetches.
+                if (!split_head) swap_issue_h2d_locked();
+            } else {
+                swap_failed = true;
+                basalt::log::warn("basalt deepseek41", "drafter: adaptive expert swap read failed; keeping current experts");
+            }
+            swap_busy = false;
+        }
+        swap_cv.notify_one();
+    }
+}
+
+void DsparkDrafter::Impl::swap_kick_h2d() {
+    std::lock_guard<std::mutex> lk(swap_mu);
+    if (!swap_busy && swap_read_ready) swap_issue_h2d_locked();
+}
+
+void DsparkDrafter::Impl::swap_note() {
+    for (int l = 0; l < kStages; ++l) {
+        for (float& v : want[l]) v *= kWantDecay;
+        bool in[kExperts] = {};
+        for (const int e : held[l]) in[e] = true;
+        const int rows = l == kStages - 1 ? n_out : kT;
+        for (int i = 0; i < rows * kUsed; ++i)
+            if (const int e = h_want[(size_t) l * kT * kUsed + (size_t) i]; e >= 0 && e < kExperts) {
+                want[l][e] += 1.f;
+                ++wanted;
+                wanted_held += in[e];
+            }
+    }
+}
+
+void DsparkDrafter::Impl::swap_start() {
+    {
+        std::lock_guard<std::mutex> lk(swap_mu);
+        if (swap_failed || swap_busy || swap_fd < 0) return;
+    }
+    if (swap_has_ev) {
+        cudaEventSynchronize(swap_ev);
+        swap_has_ev = false;
+    }
+    float best = kSwapMargin;
+    int pick_stage = -1, pick_slot = 0, pick_expert = 0;
+    for (int l = 0; l < kStages; ++l) {
+        bool in[kExperts] = {};
+        for (const int e : held[l]) in[e] = true;
+        int out = -1, slot = 0;
+        for (int e = 0; e < kExperts; ++e)
+            if (!in[e] && (out < 0 || want[l][e] > want[l][out])) out = e;
+        for (int i = 1; i < (int) held[l].size(); ++i)
+            if (want[l][held[l][(size_t) i]] < want[l][held[l][(size_t) slot]]) slot = i;
+        if (out >= 0 && want[l][out] - want[l][held[l][(size_t) slot]] > best) {
+            best = want[l][out] - want[l][held[l][(size_t) slot]];
+            pick_stage = l;
+            pick_slot = slot;
+            pick_expert = out;
+        }
+    }
+    if (pick_stage < 0) return;
+    {
+        std::lock_guard<std::mutex> lk(swap_mu);
+        swap_req_stage = pick_stage;
+        swap_req_slot = pick_slot;
+        swap_req_expert = pick_expert;
+        swap_busy = true;
+    }
+    swap_cv.notify_one();
+}
+
+void DsparkDrafter::Impl::swap_finish(cudaStream_t wait_st) {
+    bool has_ev = false;
+    {
+        std::unique_lock<std::mutex> lk(swap_mu);
+        swap_cv.wait(lk, [&] { return !swap_busy; });
+        if (swap_read_ready) swap_issue_h2d_locked();
+        has_ev = swap_has_ev;
+        swap_has_ev = false;
+    }
+    if (has_ev) cudaStreamWaitEvent(wait_st, swap_ev, 0);
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before

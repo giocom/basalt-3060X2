@@ -10,6 +10,9 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.wanted > 0)
+        basalt::log::info("basalt deepseek41", "drafter: %.1f%% of the experts its blocks want were held, %lld swaps",
+                          100.0 * (double) d.wanted_held / (double) d.wanted, d.swaps);
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
@@ -233,6 +236,10 @@ void DsparkDrafter::after_staging(void* stream) {
     if (p_->staging_used) cudaStreamWaitEvent((cudaStream_t) stream, p_->ev_staged, 0);
 }
 
+void DsparkDrafter::kick_swap_h2d() {
+    if (p_->h_want) p_->swap_kick_h2d();
+}
+
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err,
                                 const DsparkDrawMeta* draw) {
     core::OnDevice g(p_->device);
@@ -284,6 +291,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 return false;
             }
         }
+        if (d.h_want) d.swap_finish(d.st);
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
@@ -340,6 +348,10 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     if (e != cudaSuccess) {
         err = std::string("dspark draft: ") + cudaGetErrorString(e);
         return false;
+    }
+    if (d.h_want) {
+        d.swap_note();
+        d.swap_start();
     }
     float body = 0, head_ms = 0;
     cudaEventElapsedTime(&body, d.ev0, d.ev_body);
@@ -443,6 +455,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                     return false;
                 }
             }
+            if (d.h_want) d.swap_finish(d.st);
             cudaEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body_b[S][0], [&] { d.run_body_batch_seg(S, 0); }, err)) return false;
             d.run_mqa_batch(S, 0, items + base);

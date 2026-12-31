@@ -59,10 +59,24 @@ DsparkDrafter::Impl::~Impl() {
         if (head_br_st) cudaStreamDestroy(head_br_st);
         if (head_st) cudaStreamDestroy(head_st);
     }
+    if (swap_thr.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(swap_mu);
+            swap_stop = true;
+        }
+        swap_cv.notify_one();
+        swap_thr.join();
+    }
     core::OnDevice g(device);
+    if (swap_st) cudaStreamSynchronize(swap_st);
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
+    if (swap_ev) cudaEventDestroy(swap_ev);
+    if (swap_st) cudaStreamDestroy(swap_st);
+    if (swap_pin) cudaFreeHost(swap_pin);
+    if (h_want) cudaFreeHost(h_want);
+    if (swap_fd >= 0) platform::close_fd(swap_fd);
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
@@ -288,9 +302,65 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             err = "dspark: the routed experts are not MXFP4";
             return false;
         }
+        const char* swap_env = std::getenv("BASALT_DSPARK_SWAP");
+        const bool swap_on = !swap_env || swap_env[0] != '0';
+        if (swap_on && s.n_exp < kExperts) {
+            std::vector<int> every((size_t) kExperts);
+            for (int e = 0; e < kExperts; ++e) every[(size_t) e] = e;
+            bool sw_ok = rows_of(b + "ffn_gate_inp.weight", s.router_all, (size_t) kN, every) &&
+                         rows_of(b + "exp_probs_b.bias", s.bias_all, 1, every);
+            if (sw_ok && !h_want) {
+                sw_ok = cudaHostAlloc((void**) &h_want, kStages * kT * kUsed * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
+                        cudaHostGetDevicePointer((void**) &d_want, h_want, 0) == cudaSuccess &&
+                        buf(want_ids, (size_t) kT * kUsed) &&
+                        buf(want_logits, (size_t) kT * kExperts) &&
+                        buf(want_w, (size_t) kT * kUsed);
+            }
+            if (sw_ok) {
+                held[l] = kp;
+                const char* names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+                for (int k = 0; k < 3; ++k) {
+                    const TensorInfo* t = find(b + names[k]);
+                    piece_at[l][k] = section.offset + g->data_start() + t->offset;
+                    piece_bytes[k] = bytes_of(*t) / kExperts;
+                }
+                for (const int e : kp) want[l][e] = 0.5f;
+            } else {
+                (void) cudaGetLastError();
+                err.clear();
+                for (int j = 0; j <= l; ++j) stage[j].router_all = stage[j].bias_all = nullptr;
+                if (h_want) { cudaFreeHost(h_want); h_want = nullptr; d_want = nullptr; }
+            }
+        }
         if (!buf(s.ring, (size_t) kWindowSlots * kLatent)) {
             err = "dspark: out of device memory";
             return false;
+        }
+    }
+    if (h_want) {
+        const size_t total_exp_bytes = (size_t) (piece_bytes[0] + piece_bytes[1] + piece_bytes[2]);
+        swap_fd = platform::open_fd_utf8(section.path);
+        const bool sw_ready =
+            swap_fd >= 0 && total_exp_bytes > 0 &&
+            cudaHostAlloc((void**) &swap_pin, total_exp_bytes, cudaHostAllocDefault) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&swap_st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming) == cudaSuccess;
+        if (sw_ready) {
+            swap_thr = std::thread(&Impl::swap_worker_loop, this);
+            basalt::log::info("basalt deepseek41",
+                              "drafter: adaptive expert swap enabled (%d/%d held per stage, %.1f MiB/expert)",
+                              stage[0].n_exp, kExperts, (double) total_exp_bytes / 1048576.0);
+        } else {
+            (void) cudaGetLastError();
+            if (swap_ev) { cudaEventDestroy(swap_ev); swap_ev = nullptr; }
+            if (swap_st) { cudaStreamDestroy(swap_st); swap_st = nullptr; }
+            if (swap_pin) { cudaFreeHost(swap_pin); swap_pin = nullptr; }
+            if (swap_fd >= 0) { platform::close_fd(swap_fd); swap_fd = -1; }
+            cudaFreeHost(h_want);
+            h_want = nullptr;
+            d_want = nullptr;
+            for (int j = 0; j < kStages; ++j) stage[j].router_all = stage[j].bias_all = nullptr;
+            basalt::log::warn("basalt deepseek41", "drafter: adaptive expert swap unavailable; keeping static experts");
         }
     }
     auto ft_head = [&](const std::string& n, float*& p, size_t expect) {
