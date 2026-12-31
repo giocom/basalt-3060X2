@@ -375,6 +375,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
             set_card(head_);
             st = stream_;
+            if (drafter_ && drafter_card_ != head_) drafter_->kick_swap_h2d();
             if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
         }
 

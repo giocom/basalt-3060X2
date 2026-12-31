@@ -29,8 +29,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace basalt::models::deepseek41 {
 
@@ -60,6 +64,7 @@ struct Stage {
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
     float *router = nullptr, *router_bias = nullptr;
+    float *router_all = nullptr, *bias_all = nullptr;   ///< full 128-expert router for adaptive expert swapping
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
     int n_exp = kExperts;       ///< routed experts kept, the router's choices
 };
@@ -139,6 +144,33 @@ struct DsparkDrafter::Impl {
     const float* h_emb_dev = nullptr;
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
+    // Adaptive in-RAM/page-cached expert swapping when n_exp < kExperts (BASALT_DSPARK_SWAP=1, default on).
+    // While the main model verifies (~80-150 ms), a background worker preads the highest-demand missing expert
+    // into a single pinned staging buffer and H2D-copies it straight into the evicted VRAM slot on swap_st.
+    // Because device pointers never change, g_body CUDA graphs remain valid without re-capture.
+    static constexpr float kWantDecay = 0.97f, kSwapMargin = 1.0f;
+    int32_t *h_want = nullptr, *d_want = nullptr;   // [kStages][kT][kUsed] mapped pinned
+    int32_t* want_ids = nullptr;
+    float *want_logits = nullptr, *want_w = nullptr;
+    std::vector<int> held[kStages];
+    float want[kStages][kExperts] = {};
+    uint64_t piece_at[kStages][3] = {}, piece_bytes[3] = {};
+    int swap_fd = -1;
+    uint8_t* swap_pin = nullptr;
+    cudaStream_t swap_st = nullptr;
+    cudaEvent_t swap_ev = nullptr;
+    std::thread swap_thr;
+    std::mutex swap_mu;
+    std::condition_variable swap_cv;
+    bool swap_stop = false, swap_busy = false, swap_read_ready = false, swap_has_ev = false, swap_failed = false;
+    int swap_req_stage = -1, swap_req_slot = 0, swap_req_expert = 0;
+    long long swaps = 0, wanted = 0, wanted_held = 0;
+    void swap_worker_loop();
+    void swap_issue_h2d_locked();
+    void swap_kick_h2d();
+    void swap_note();
+    void swap_start();
+    void swap_finish(cudaStream_t wait_st);
     float* h_conf = nullptr;
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
