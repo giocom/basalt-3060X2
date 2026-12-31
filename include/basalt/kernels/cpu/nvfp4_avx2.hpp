@@ -34,5 +34,9 @@ void nvfp4_256_down_rows_dpbusd(const uint8_t* w, size_t row_bytes, int n, float
                                 float* const* out, int r0, int r1);
 void nvfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
+void nvfp4_256_gu_rows_evex256(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
+                               const SwiGlu& glu, const void* const* act, int nt, float* const* ff, int r0, int r1);
+void nvfp4_256_down_rows_evex256(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
+                                 float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu

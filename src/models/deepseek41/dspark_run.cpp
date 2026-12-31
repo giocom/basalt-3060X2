@@ -102,38 +102,38 @@ void DsparkDrafter::Impl::run_body() {
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     if (n > 0) {
-        after(st, br_st, ev_br[0]);
-        dspark_conf_h(conf_w, hcout, kT, n, kN, 1, kT, conf_hp, br_st);
+        after(head_st, head_br_st, ev_head_br[0]);
+        dspark_conf_h(conf_w, head_hcout, kT, n, kN, 1, kT, conf_hp, head_br_st);
     }
     {
         const kernels::PdlScope pdl_h(true, true);
-        kernels::native_quantize_q8_1(normed, xq, kN, n, st);
+        kernels::native_quantize_q8_1(head_normed, head_xq, kN, n, head_st);
         const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
         if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, n)) {
-            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
+            kernels::q6k_vhead(vp, head.p, head_xq, logits, kN, (int) V, n, vhead_ws, head_st);
         } else {
-            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+            kernels::native_mmvq(head.type, head.p, head_xq, logits, kN, (int) V, n, head_st);
         }
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
-    const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
+    if (n > 0) after(head_br_st, head_st, ev_head_br[1]);
+    const int32_t* tok0 = head_dtok;   // [0] = anchor, [i + 1] = the token of row i
     for (int i = 0; i < n; ++i) {
         const float* chp = conf_hp + (size_t) i * kMarkovR;
         if (draw_stochastic) {
             dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
-                                    dconf + i, st);
-            dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
-                              d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
+                                    dconf + i, head_st);
+            dspark_sample_row(col, (int) V, d_draw_meta, i, head_dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
+                              d_q_p + (size_t) i * kDsparkQMax, sample_ws, head_st);
         } else {
             dspark_markov_step_greedy(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V,
-                                      dtok + i + 1, dconf + i, markov_ws, st);
+                                      head_dtok + i + 1, dconf + i, markov_ws, head_st);
         }
     }
-    cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(h_out, head_dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, head_st);
+    cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, head_st);
     if (draw_stochastic) {
-        cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, head_st);
+        cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, head_st);
     }
 }
 
@@ -266,41 +266,41 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     const int total_n = S * n;
     if (n > 0) {
-        after(st, br_st, ev_br[0]);
-        dspark_conf_h(conf_w, hcout, kT, n, kN, S, kT, conf_hp, br_st);
+        after(head_st, head_br_st, ev_head_br[0]);
+        dspark_conf_h(conf_w, head_hcout, kT, n, kN, S, kT, conf_hp, head_br_st);
     }
     {
         const kernels::PdlScope pdl_h(true, true);
-        const float* head_in = normed;
+        const float* head_in = head_normed;
         if (n < kT) {
-            dspark_compact_rows(normed, S, kT, n, kN, cur, st);
-            head_in = cur;
+            dspark_compact_rows(head_normed, S, kT, n, kN, head_cur, head_st);
+            head_in = head_cur;
         }
-        kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
+        kernels::native_quantize_q8_1(head_in, head_xq, kN, total_n, head_st);
         const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
         if (vp && vhead_ws && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
-            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
+            kernels::q6k_vhead(vp, head.p, head_xq, logits, kN, (int) V, total_n, vhead_ws, head_st);
         } else {
-            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+            kernels::native_mmvq(head.type, head.p, head_xq, logits, kN, (int) V, total_n, head_st);
         }
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
+    if (n > 0) after(head_br_st, head_st, ev_head_br[1]);
     for (int i = 0; i < n; ++i) {
         if (draw_stochastic) {
-            dspark_markov_bias_conf_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
-                                          col, dconf, st);
-            dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
+            dspark_markov_bias_conf_batch(w1, w2, logits, conf_w + kN, conf_hp, head_dtok_b, kT + 1, i, (int) V, S, n, kT,
+                                          col, dconf, head_st);
+            dspark_sample_batch(col, (int) V, d_draw_meta, i, S, head_dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, head_st);
         } else {
-            dspark_markov_step_greedy_batch(w1, w2, logits, conf_w + kN, conf_hp, dtok_b, kT + 1, i, (int) V, S, n, kT,
-                                            dconf, markov_ws, st);
+            dspark_markov_step_greedy_batch(w1, w2, logits, conf_w + kN, conf_hp, head_dtok_b, kT + 1, i, (int) V, S, n, kT,
+                                            dconf, markov_ws, head_st);
         }
     }
-    cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(h_out_b, head_dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, head_st);
+    cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, head_st);
     if (draw_stochastic) {
         cudaMemcpyAsync(h_q_ids_b, d_q_ids, (size_t) total_n * kDsparkQMax * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_q_p_b, d_q_p, (size_t) total_n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
+                        cudaMemcpyDeviceToHost, head_st);
+        cudaMemcpyAsync(h_q_p_b, d_q_p, (size_t) total_n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, head_st);
     }
 }
 

@@ -40,6 +40,25 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
 }
 
 DsparkDrafter::Impl::~Impl() {
+    if (split_head) {
+        core::OnDevice hg(head_dev);
+        if (head_br_st) cudaStreamSynchronize(head_br_st);
+        if (head_st) cudaStreamSynchronize(head_st);
+        for (cudaGraphExec_t& e : g_head) { if (e) { cudaGraphExecDestroy(e); e = nullptr; } }
+        for (cudaGraphExec_t& e : g_head_draw) { if (e) { cudaGraphExecDestroy(e); e = nullptr; } }
+        for (int s = 0; s <= kDsparkMaxBatchSlots; ++s) {
+            for (cudaGraphExec_t& e : g_head_b[s]) { if (e) { cudaGraphExecDestroy(e); e = nullptr; } }
+            for (cudaGraphExec_t& e : g_head_draw_b[s]) { if (e) { cudaGraphExecDestroy(e); e = nullptr; } }
+        }
+        if (vhead_ws) { cudaFree(vhead_ws); vhead_ws = nullptr; }
+        for (void* p : head_allocs) cudaFree(p);
+        if (ev_head0) cudaEventDestroy(ev_head0);
+        if (ev_head1) cudaEventDestroy(ev_head1);
+        for (cudaEvent_t e : ev_head_br)
+            if (e) cudaEventDestroy(e);
+        if (head_br_st) cudaStreamDestroy(head_br_st);
+        if (head_st) cudaStreamDestroy(head_st);
+    }
     core::OnDevice g(device);
     if (stage_st) cudaStreamSynchronize(stage_st);
     if (br_st) cudaStreamSynchronize(br_st);
@@ -98,6 +117,17 @@ bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
     return true;
 }
 
+bool DsparkDrafter::Impl::alloc_head(void** p, size_t bytes) {
+    if (!split_head) return alloc(p, bytes);
+    core::OnDevice hg(head_dev);
+    void* v = nullptr;
+    if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+    cudaMemset(v, 0, bytes);
+    head_allocs.push_back(v);
+    *p = v;
+    return true;
+}
+
 bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst, size_t pad) {
     if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
     return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -148,18 +178,38 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     const int file = reads->file(section.path);
     int dev = 0;
     cudaGetDevice(&dev);
-    const auto queue = [&](uint64_t at, size_t bytes, void* dst) {   // file bytes `at` of the section's data to `dst`
+    head_dev = main.card_device(main.head_card());
+    split_head = (device != head_dev);
+    if (split_head) {
+        auto try_p2p = [](int a, int b) {
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can) {
+                core::OnDevice on_a(a);
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(b, 0);
+                if (pe != cudaSuccess) (void) cudaGetLastError();
+            }
+        };
+        try_p2p(device, head_dev);
+        try_p2p(head_dev, device);
+    }
+    const auto queue_on = [&](int d, uint64_t at, size_t bytes, void* dst) {
         core::LoadItem it;
         it.file = file;
         it.off = section.offset + g->data_start() + at;
         it.bytes = bytes;
         it.dev = dst;
-        it.device = dev;
+        it.device = d;
         reads->add(it);
     };
+    const auto queue = [&](uint64_t at, size_t bytes, void* dst) { queue_on(dev, at, bytes, dst); };
     const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
         if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
         queue(t.offset, bytes, *dst);
+        return true;
+    };
+    const auto upload_head_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
+        if (bytes == 0 || !alloc_head(dst, bytes + pad)) return false;
+        queue_on(head_dev, t.offset, bytes, *dst);
         return true;
     };
     for (const MetaValue& v : g->get("dflash.target_layers")->items) target_layers.push_back((int) v.u);
@@ -243,8 +293,17 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             return false;
         }
     }
+    auto ft_head = [&](const std::string& n, float*& p, size_t expect) {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (t->type != 0 || t->elements() != expect) {
+            err = "dspark: " + n + " is not the expected fp32 tensor";
+            return false;
+        }
+        return upload_head_t(*t, bytes_of(*t), (void**) &p);
+    };
     if (!wt("fc.weight", fc) || !ft("enc.output_norm.weight", enc_norm, kN) || !ft("output_norm.weight", out_norm, kN) ||
-        !ft("conf_proj.weight", conf_w, kN + kMarkovR)) {
+        !ft_head("conf_proj.weight", conf_w, kN + kMarkovR)) {
         if (err.empty()) err = "dspark: cannot upload the heads";
         return false;
     }
@@ -254,37 +313,21 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    if (!upload_head_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_head_t(*t2, bytes_of(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
 
-    // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
-    // head, else copied from that card
+    // The main model's output matrix is always read in place on head_dev (shared directly without duplication, even
+    // when the drafter body lives on card 0 in split_head mode).
     const DevTensor* h = main.tensor("output.weight");
     if (!h) {
         err = "dspark: the main model has no output matrix";
         return false;
     }
-    const int head_dev = main.card_device(main.head_card());
     head.type = h->type;
-    if (device == head_dev) {
-        head.p = h->ptr;
-        head_on_main = true;
-    } else {
-        if (!alloc(&head.p, h->bytes)) {
-            err = "dspark: out of device memory (output matrix)";
-            return false;
-        }
-        core::LoadItem it;   // copied from the head card once the pass has placed it there
-        it.from = (const uint8_t*) h->ptr;
-        it.from_device = head_dev;
-        it.bytes = h->bytes;
-        it.dev = head.p;
-        it.device = dev;
-        it.count = 0;
-        reads->add(it);
-    }
+    head.p = h->ptr;
+    head_on_main = true;
     mask_emb.resize(kN);
     if (!main.embedding_row(mask_id, mask_emb.data(), err)) return false;
 
@@ -315,8 +358,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
               buf(mws, sparse_mqa_workspace_floats(mws_rows, kT) + 64) &&
               buf(sh_g, (size_t) cap_rows * kFF) && buf(sh_u, (size_t) cap_rows * kFF) &&
               buf(sh_h, (size_t) cap_rows * kFF) && buf(moe_d, (size_t) cap_rows * kUsed * kN) &&
-              buf(logits, (size_t) cap_rows * V) && buf(col, (size_t) batch_cap * V) &&
-              buf(conf_hp, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
+              buf_head(logits, (size_t) cap_rows * V) && buf_head(col, (size_t) batch_cap * V) &&
+              buf_head(conf_hp, (size_t) cap_rows * kMarkovR) && buf_head(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
               buf(feat, kInjectRows * ff) && buf(mainx, kInjectRows * (size_t) kN) &&
               buf(mainxn, kInjectRows * (size_t) kN);
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
@@ -327,16 +370,24 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
-         alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
-         alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
-         buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
-         buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
+         alloc_head(&markov_ws, dspark_markov_workspace_bytes()) &&
+         alloc_head(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
+         buf_head(d_draw_meta, (size_t) batch_cap) && buf_head(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
+         buf_head(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
     if (batch_cap > 1) {
         ok = ok && buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
              buf(dtok_b, (size_t) batch_cap * (kT + 1));
+    }
+    if (split_head) {
+        ok = ok && buf_head(head_normed, Tn) && buf_head(head_hcout, Tn) &&
+             alloc_head(&head_xq, kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8))) &&
+             buf_head(head_dtok, (size_t) (kT + 1));
+        if (batch_cap > 1) {
+            ok = ok && buf_head(head_cur, Tn) && buf_head(head_dtok_b, (size_t) batch_cap * (kT + 1));
+        }
     }
     if (!ok) {
         err = "dspark: out of device memory (scratch)";
@@ -349,6 +400,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     dsel = dmeta + 4 * kT;
     dlive = dmeta + 4 * kT + kT * kT;
     dtok = dlive + 1;
+    if (!split_head) {
+        head_normed = normed;
+        head_hcout = hcout;
+        head_cur = cur;
+        head_xq = xq;
+        head_dtok = dtok;
+        head_dtok_b = dtok_b;
+    }
     {
         std::vector<float> rows((size_t) 4 * (kT - 1) * kN);
         for (size_t r = 0; r < (size_t) 4 * (kT - 1); ++r) std::memcpy(rows.data() + r * kN, mask_emb.data(), (size_t) kN * 4);
@@ -405,6 +464,24 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         cudaEventCreateWithFlags(&ev_inject, cudaEventDisableTiming) != cudaSuccess) {
         err = "dspark: cannot create a stream";
         return false;
+    }
+    if (split_head) {
+        core::OnDevice hg(head_dev);
+        if (cudaStreamCreate(&head_st) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&head_br_st, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreate(&ev_head0) != cudaSuccess || cudaEventCreate(&ev_head1) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_head_br[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_head_br[1], cudaEventDisableTiming) != cudaSuccess) {
+            err = "dspark: cannot create a head stream";
+            return false;
+        }
+    } else {
+        head_st = st;
+        head_br_st = br_st;
+        ev_head0 = ev_body;
+        ev_head1 = ev1;
+        ev_head_br[0] = ev_br[0];
+        ev_head_br[1] = ev_br[1];
     }
     return true;
 }

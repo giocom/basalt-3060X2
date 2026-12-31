@@ -55,7 +55,7 @@ int DsparkDrafter::feature_floats() const { return kN * (int) p_->target_layers.
 
 void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
-    core::OnDevice g(d.device);
+    core::OnDevice g(d.head_on_main ? d.head_dev : d.device);
     const size_t wsb = kernels::q6k_vhead_scratch_bytes();
     if (d.head_on_main) {
         if (!d.main.vhead_proxy() || d.vhead_ws) return;
@@ -243,8 +243,12 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
     }
     const std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     n_out = std::clamp(n_out, 1, kT);
-    // An abandoned block may still be reading the mapped host staging on d.st.
+    // An abandoned block may still be reading the mapped host staging on d.st / d.head_st.
     if (d.block_live) {
+        if (d.split_head) {
+            core::OnDevice hg(d.head_dev);
+            (void) cudaStreamSynchronize(d.head_st);
+        }
         const cudaError_t se = cudaStreamSynchronize(d.st);
         d.block_live = false;
         if (se != cudaSuccess) {
@@ -273,8 +277,9 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         d.bind(w);
         if (stochastic) {
             *d.h_draw_meta = *draw;
-            if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.st) !=
-                cudaSuccess) {
+            if (!d.split_head &&
+                cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.st) !=
+                    cudaSuccess) {
                 err = "dspark draft: cannot upload draw meta";
                 return false;
             }
@@ -283,8 +288,28 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
         cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
-        if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
-        cudaEventRecord(d.ev1, d.st);
+        if (d.split_head) {
+            core::OnDevice hg(d.head_dev);
+            if (cudaStreamWaitEvent(d.head_st, d.ev_body, 0) != cudaSuccess ||
+                cudaMemcpyPeerAsync(d.head_normed, d.head_dev, d.normed, d.device, (size_t) kT * kN * sizeof(float), d.head_st) != cudaSuccess ||
+                cudaMemcpyPeerAsync(d.head_hcout, d.head_dev, d.hcout, d.device, (size_t) kT * kN * sizeof(float), d.head_st) != cudaSuccess ||
+                cudaMemcpyPeerAsync(d.head_dtok, d.head_dev, d.dtok, d.device, sizeof(int32_t), d.head_st) != cudaSuccess) {
+                err = "dspark draft: cross-card head handoff failed";
+                return false;
+            }
+            if (stochastic &&
+                cudaMemcpyAsync(d.d_draw_meta, d.h_draw_meta, sizeof(DsparkDrawMeta), cudaMemcpyHostToDevice, d.head_st) !=
+                    cudaSuccess) {
+                err = "dspark draft: cannot upload draw meta";
+                return false;
+            }
+            cudaEventRecord(d.ev_head0, d.head_st);
+            if (!d.launch_on(d.head_st, head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
+            cudaEventRecord(d.ev_head1, d.head_st);
+        } else {
+            if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
+            cudaEventRecord(d.ev1, d.st);
+        }
         d.block_live = true;
         d.block_drawn = stochastic;
         d.block_pos = pos;
@@ -305,17 +330,30 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         return false;
     }
     d.block_live = false;
-    const cudaError_t e = cudaStreamSynchronize(d.st);
+    cudaError_t e = cudaSuccess;
+    if (d.split_head) {
+        core::OnDevice hg(d.head_dev);
+        e = cudaStreamSynchronize(d.head_st);
+    } else {
+        e = cudaStreamSynchronize(d.st);
+    }
     if (e != cudaSuccess) {
         err = std::string("dspark draft: ") + cudaGetErrorString(e);
         return false;
     }
-    float body = 0, all = 0;
+    float body = 0, head_ms = 0;
     cudaEventElapsedTime(&body, d.ev0, d.ev_body);
-    cudaEventElapsedTime(&all, d.ev0, d.ev1);
+    if (d.split_head) {
+        core::OnDevice hg(d.head_dev);
+        cudaEventElapsedTime(&head_ms, d.ev_head0, d.ev_head1);
+    } else {
+        float all = 0;
+        cudaEventElapsedTime(&all, d.ev0, d.ev1);
+        head_ms = all - body;
+    }
     ++d.blocks;
     d.ms_body += body;
-    d.ms_head += all - body;
+    d.ms_head += head_ms;
     out.n = d.n_out;
     out.drawn = d.block_drawn;
     out.pos = d.block_pos;
@@ -336,6 +374,10 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     if (d.block_live) {
+        if (d.split_head) {
+            core::OnDevice hg(d.head_dev);
+            (void) cudaStreamSynchronize(d.head_st);
+        }
         const cudaError_t se = cudaStreamSynchronize(d.st);
         d.block_live = false;
         if (se != cudaSuccess) {
@@ -394,7 +436,8 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                         d.h_draw_b[s].temperature = 0.0f;
                     }
                 }
-                if (cudaMemcpyAsync(d.d_draw_meta, d.h_draw_b, (size_t) S * sizeof(DsparkDrawMeta),
+                if (!d.split_head &&
+                    cudaMemcpyAsync(d.d_draw_meta, d.h_draw_b, (size_t) S * sizeof(DsparkDrawMeta),
                                     cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
                     err = "dspark draft_batch: cannot upload draw meta";
                     return false;
@@ -410,19 +453,47 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             if (!d.launch(d.g_body_b[S][3], [&] { d.run_body_batch_seg(S, 3); }, err)) return false;
             cudaEventRecord(d.ev_body, d.st);
             cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
-            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
-            cudaEventRecord(d.ev1, d.st);
-            const cudaError_t se = cudaStreamSynchronize(d.st);
+            cudaError_t se = cudaSuccess;
+            float body = 0, head_ms = 0;
+            if (d.split_head) {
+                core::OnDevice hg(d.head_dev);
+                const size_t rows_b = (size_t) S * kT * kN * sizeof(float);
+                if (cudaStreamWaitEvent(d.head_st, d.ev_body, 0) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(d.head_normed, d.head_dev, d.normed, d.device, rows_b, d.head_st) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(d.head_hcout, d.head_dev, d.hcout, d.device, rows_b, d.head_st) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(d.head_dtok_b, d.head_dev, d.dtok_b, d.device, (size_t) S * (kT + 1) * sizeof(int32_t), d.head_st) != cudaSuccess) {
+                    err = "dspark draft_batch: cross-card head handoff failed";
+                    return false;
+                }
+                if (any_stochastic &&
+                    cudaMemcpyAsync(d.d_draw_meta, d.h_draw_b, (size_t) S * sizeof(DsparkDrawMeta),
+                                    cudaMemcpyHostToDevice, d.head_st) != cudaSuccess) {
+                    err = "dspark draft_batch: cannot upload draw meta";
+                    return false;
+                }
+                cudaEventRecord(d.ev_head0, d.head_st);
+                if (!d.launch_on(d.head_st, head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
+                cudaEventRecord(d.ev_head1, d.head_st);
+                se = cudaStreamSynchronize(d.head_st);
+                if (se == cudaSuccess) cudaEventElapsedTime(&head_ms, d.ev_head0, d.ev_head1);
+            } else {
+                if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err)) return false;
+                cudaEventRecord(d.ev1, d.st);
+                se = cudaStreamSynchronize(d.st);
+            }
             if (se != cudaSuccess) {
                 err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
                 return false;
             }
-            float body = 0, all = 0;
             cudaEventElapsedTime(&body, d.ev0, d.ev_body);
-            cudaEventElapsedTime(&all, d.ev0, d.ev1);
+            if (!d.split_head) {
+                float all = 0;
+                cudaEventElapsedTime(&all, d.ev0, d.ev1);
+                head_ms = all - body;
+            }
             d.blocks += S;
             d.ms_body += body;
-            d.ms_head += all - body;
+            d.ms_head += head_ms;
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 DsparkDraft& o = out[base + s];
