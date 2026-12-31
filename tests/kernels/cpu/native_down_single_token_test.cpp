@@ -198,7 +198,7 @@ int run_case(const Case& c, bool check_ratio) {
 
 int main(int argc, char** argv) {
     const bool parity_only = argc > 1 && std::string(argv[1]) == "--parity-only";
-    if (!cpu_avx2_ok() || cpu_avx512_ok() || cpu_avxvnni_ok()) {
+    if (!cpu_avx2_ok() || cpu_avx512_novbmi_ok() || cpu_avxvnni_ok()) {
         std::printf("SKIP: this test is for AVX2 without AVX-512/VNNI\n");
         return 77;
     }

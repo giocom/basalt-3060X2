@@ -131,6 +131,34 @@ void kq256_rows_vnni(int, const uint8_t*, size_t, int, const void* const*, int, 
 void kq256_rows_vnni_int8(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_rows_vnni_int8");
 }
+void iq1_256_rows_evex256(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1_256_rows_evex256");
+}
+void iq256_gu_rows_evex256(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq256_gu_rows_evex256");
+}
+void iq256_rows_evex256(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq256_rows_evex256");
+}
+void iq_exact_256_rows_evex256(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq_exact_256_rows_evex256");
+}
+void iq4nl256_down_rows_evex256(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq4nl256_down_rows_evex256");
+}
+void kq256_gu_rows_evex256(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_gu_rows_evex256");
+}
+void kq256_rows_evex256(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_rows_evex256");
+}
+void nvfp4_256_gu_rows_evex256(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int,
+                               float* const*, int, int) {
+    absent("nvfp4_256_gu_rows_evex256");
+}
+void nvfp4_256_down_rows_evex256(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
+    absent("nvfp4_256_down_rows_evex256");
+}
 void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq512_rows"); }
 
 namespace exl3_detail {

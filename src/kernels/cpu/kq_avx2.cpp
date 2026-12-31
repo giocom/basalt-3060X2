@@ -69,7 +69,9 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     static const bool vnni = cpu_avxvnni_ok();
+    static const bool evex_vnni = !vnni && cpu_avx512_novbmi_ok();
     if (vnni) kq256_gu_rows_vnni(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    else if (evex_vnni) kq256_gu_rows_evex256(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
     else kq256_gu_rows_base(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
@@ -80,7 +82,9 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     static const bool vnni = cpu_avxvnni_ok();
+    static const bool evex_vnni = !vnni && cpu_avx512_novbmi_ok();
     if (vnni) kq256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
+    else if (evex_vnni) kq256_rows_evex256(type, w, row_bytes, n, act, nt, out, r0, r1);
     else kq256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 

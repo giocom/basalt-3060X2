@@ -320,7 +320,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // Check if asymmetric split sizing applies: Card 0 holds layers 0..yl-1 and processes all tokens (up to 16K in 1 pass),
     // while Card 1 holds layers yl..n_layers-1 and only ever runs <= past_yl rows past layer yl's compressor.
     int yl_skip = -1;
-    if (split_ && !short_prompt_ && m_.tiers().prompt_skip && !d.native_experts) {
+    if (split_ && !short_prompt_ && m_.tiers().prompt_skip) {
         for (int l = 0; l < g_.n_layers; ++l)
             if (g_.compress_ratio[(size_t) l] == 1) { yl_skip = l; break; }
         if (yl_skip > 0 && yl_skip == m_.split_at()) {

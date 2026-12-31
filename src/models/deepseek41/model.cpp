@@ -555,13 +555,15 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         uint64_t dsp = 0;
         std::string derr;
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
-            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
+            // Split-head DSpark: when the drafter body runs on card 0, head/Markov (~192 MiB) stays on card 1 and
+            // reads output.weight + vhead_proxy in place with zero duplication (dspark_load.cpp).
             split_dsp_head_ = dsp + kDrafterScratch;
-            const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            constexpr uint64_t kSplitHeadKeep = 192ull << 20;
+            split_dsp_card0_ = split_dsp_head_ > kSplitHeadKeep ? split_dsp_head_ - kSplitHeadKeep : split_dsp_head_;
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
+                head_side += split_dsp_head_ - split_dsp_card0_;
             } else if (req_->drafter_device < 0 ||
                        (c.cards.size() == 2 && req_->drafter_device == c.cards[1].device)) {
                 head_side += split_dsp_head_;
@@ -668,9 +670,12 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
                               req_->drafter_device == devices[1];
     const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
+    const uint64_t forced_head_keep = forced_card0 ? (split_dsp_head_ - split_dsp_card0_) : 0;
     const uint64_t base_no_drafter[2] = {
         forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
-        (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],
+        (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_
+        : (forced_card0 && need[1] > forced_head_keep)                ? need[1] - forced_head_keep
+                                                                      : need[1],
     };
     std::vector<uint64_t> layer_avg_blob((size_t) g.n_layers, 0);
     for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
@@ -686,13 +691,23 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
         drafter_card_ = 0;
     else if (forced_card1 || forced_other)
         drafter_card_ = 1;
-    else
-        drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
-                                                  same_dev);
+    else {
+        constexpr uint64_t kSplitHeadKeep = 192ull << 20;
+        const uint64_t keep_h = (!same_dev && split_dsp_head_ > kSplitHeadKeep) ? kSplitHeadKeep : 0;
+        const uint64_t adj_base[2] = {base_no_drafter[0], base_no_drafter[1] + keep_h};
+        const uint64_t dh_net = split_dsp_head_ > keep_h ? split_dsp_head_ - keep_h : split_dsp_head_;
+        drafter_card_ = ctxp::choose_drafter_card(room, adj_base, expert_slot_bytes, dh_net, split_dsp_card0_, same_dev);
+    }
     split_need_ = {base_no_drafter[0], base_no_drafter[1]};
     if (!forced_other && split_dsp_head_ > 0) {
-        if (drafter_card_ == 0) split_need_[0] += split_dsp_card0_;
-        else split_need_[1] += split_dsp_head_;
+        if (drafter_card_ == 0) {
+            constexpr uint64_t kSplitHeadKeep = 192ull << 20;
+            const uint64_t keep_h = (!same_dev && split_dsp_head_ > kSplitHeadKeep) ? kSplitHeadKeep : 0;
+            split_need_[0] += split_dsp_card0_;
+            split_need_[1] += keep_h;
+        } else {
+            split_need_[1] += split_dsp_head_;
+        }
     }
     cut_ = cut_l;
     second_ = devices.size() > 1 ? devices[1] : -1;

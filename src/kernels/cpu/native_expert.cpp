@@ -418,7 +418,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
-    static const bool avxvnni = cpu_avxvnni_ok();
+    // On no-VBMI AVX-512 CPUs (Cascade Lake), 256-bit EVEX VNNI avoids License 2 ZMM turbo downclocking.
+    static const bool avxvnni = cpu_avxvnni_ok() || (!avx512 && avx512_novbmi);
     static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
     static const bool bmi2fast = cpu_bmi2_fast_ok();
     static const bool cpu512 = avx512;
@@ -467,7 +468,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
-        if (!avx512 && cpu_avx512_novbmi_ok() && iq512_novbmi_supported(f.gu_type) &&
+        if (!avx512 && !avxvnni && cpu_avx512_novbmi_ok() && iq512_novbmi_supported(f.gu_type) &&
             f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0) {
             iq512_novbmi_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
@@ -570,7 +571,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
-    static const bool avxvnni = cpu_avxvnni_ok();
+    static const bool avxvnni = cpu_avxvnni_ok() || (!avx512 && avx512_novbmi);
     static const bool avxvnni_int8 = cpu_avxvnni_int8_ok();
     static const bool bmi2fast = cpu_bmi2_fast_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
@@ -590,8 +591,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // base build loses to the ggml dot for those three). IQ2_S loses on both builds and IQ1_M has no measured
     // nt=1 AVX2 win, so both remain on the ggml dot path at nt=1.
     const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
-    const bool single_token_iq256 = nt == 1 && !avxvnni && !avx512 && avx2 && iq256_supported(f.d_type) &&
-        (f.d_type == GGML_TYPE_IQ3_S || f.d_type == GGML_TYPE_IQ4_XS ||
+    const bool single_token_iq256 = nt == 1 && !avx512 && avx2 && iq256_supported(f.d_type) &&
+        (avxvnni || f.d_type == GGML_TYPE_IQ3_S || f.d_type == GGML_TYPE_IQ4_XS ||
          (bmi2fast && (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS ||
                        f.d_type == GGML_TYPE_IQ3_XXS)));
     // Multi-token K-quant, IQ4_XS, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.

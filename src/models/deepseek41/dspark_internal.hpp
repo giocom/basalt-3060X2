@@ -70,8 +70,12 @@ using namespace dspark_detail;
 struct DsparkDrafter::Impl {
     const DsModel& main;
     int device = 0;
+    int head_dev = 0;
+    bool split_head = false;       // true when body runs on `device` (Card 0) and head shares output.weight on `head_dev` (Card 1)
     cudaStream_t st = nullptr, br_st = nullptr;
+    cudaStream_t head_st = nullptr, head_br_st = nullptr;
     cudaEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr, ev_br[2] = {};
+    cudaEvent_t ev_head0 = nullptr, ev_head1 = nullptr, ev_head_br[2] = {};
     // a verify window's latents, made beside the window at low priority from its features on the card: staged rows,
     // their window and positions, their stream and its end, and the drafter stream's last work the staging waits for
     cudaStream_t stage_st = nullptr;
@@ -82,6 +86,7 @@ struct DsparkDrafter::Impl {
     int64_t staged_pos0 = -1;
     bool staging_used = false;   // ev_staged has been recorded
     std::vector<void*> allocs;
+    std::vector<void*> head_allocs;
     std::vector<int> target_layers;
     int32_t mask_id = 0;
     Stage stage[kStages];
@@ -109,6 +114,10 @@ struct DsparkDrafter::Impl {
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
+    // Head-device staging (aliases body pointers when !split_head; allocated on head_dev when split_head)
+    float *head_normed = nullptr, *head_hcout = nullptr, *head_cur = nullptr;
+    void* head_xq = nullptr;
+    int32_t *head_dtok = nullptr, *head_dtok_b = nullptr;
     float *d_q_p = nullptr;
     DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
@@ -164,9 +173,14 @@ struct DsparkDrafter::Impl {
     // dspark_load.cpp
     ~Impl();
     bool alloc(void** p, size_t bytes);
+    bool alloc_head(void** p, size_t bytes);
     template <class T>
     bool buf(T*& p, size_t count) {
         return alloc((void**) &p, count * sizeof(T));
+    }
+    template <class T>
+    bool buf_head(T*& p, size_t count) {
+        return alloc_head((void**) &p, count * sizeof(T));
     }
     bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
     bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err);
@@ -186,17 +200,17 @@ struct DsparkDrafter::Impl {
     void run_mqa_batch(int S, int l, const DsparkBatchItem* items);
     void run_head_batch(int S, int n, bool draw_stochastic);
 
-    // Captures `body` into `exec` once, then launches the instance.
+    // Captures `body` on `s` into `exec` once, then launches the instance on `s`.
     template <class F>
-    bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+    bool launch_on(cudaStream_t s, cudaGraphExec_t& exec, F&& body, std::string& err) {
         if (!exec) {
-            if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
                 return false;
             }
             body();
             cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(st, &g);
+            const cudaError_t ce = cudaStreamEndCapture(s, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
             if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
@@ -210,11 +224,15 @@ struct DsparkDrafter::Impl {
                 return false;
             }
         }
-        if (cudaGraphLaunch(exec, st) != cudaSuccess) {
+        if (cudaGraphLaunch(exec, s) != cudaSuccess) {
             err = "dspark: graph launch failed";
             return false;
         }
         return true;
+    }
+    template <class F>
+    bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+        return launch_on(st, exec, std::forward<F>(body), err);
     }
 };
 

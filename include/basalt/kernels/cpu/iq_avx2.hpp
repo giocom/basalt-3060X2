@@ -76,5 +76,17 @@ void iq4nl256_down_rows_bmi2(const uint8_t* w, size_t row_bytes, int n, const vo
                              float* const* out, int r0, int r1);
 void iq4nl256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                              float* const* out, int r0, int r1);
+void iq256_gu_rows_mode_evex256(int mode, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off,
+                                int n, const void* const* act, int nt, float* const* ff, int r0, int r1);
+void iq256_rows_mode_evex256(int mode, int ggml_type, const uint8_t* w, size_t row_bytes, int n,
+                             const void* const* act, int nt, float* const* out, int r0, int r1);
+void iq256_gu_rows_evex256(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                           const void* const* act, int nt, float* const* ff, int r0, int r1);
+void iq256_rows_evex256(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                        float* const* out, int r0, int r1);
+void iq_exact_256_rows_evex256(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                               float* const* out, int r0, int r1);
+void iq4nl256_down_rows_evex256(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                                float* const* out, int r0, int r1);
 
 }  // namespace basalt::kernels::cpu
