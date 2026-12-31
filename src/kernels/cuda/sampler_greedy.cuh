@@ -262,6 +262,103 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
 #endif
 }
 
+// Multi-block greedy argmax and single-pass online-softmax top-prob for pre-Hopper GPUs (sm_86 etc.)
+// without thread-block clusters: 16 CTAs x 256 threads saturate all SMs instead of 1-SM latency-bound scan.
+constexpr int kMbAmCtas = 16;
+constexpr int kMbAmThreads = 256;
+constexpr int kMbMaxTokens = 256;
+
+struct GreedyMbScratch {
+    float* val = nullptr;   // [kMbMaxTokens * kMbAmCtas]
+    int* idx = nullptr;     // [kMbMaxTokens * kMbAmCtas]
+};
+
+__device__ __forceinline__ void mb_take(float s, int v, float& bv, int& best) {
+    if (s > bv) { bv = s; best = v; }
+}
+__device__ __forceinline__ void mb_merge(float ov, int oi, float& bv, int& best) {
+    if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+}
+
+__global__ void sampler_greedy_mb_pass1_kernel(const float* __restrict__ logits, int n_vocab,
+                                               float* __restrict__ pval, int* __restrict__ pidx) {
+    const int cta = blockIdx.x;
+    const int tok = blockIdx.y;
+    const float* l = logits + (size_t) tok * n_vocab;
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    constexpr int S = kMbAmCtas * kMbAmThreads;
+    int v = cta * kMbAmThreads + (int) threadIdx.x;
+    for (; v + 3 * S < n_vocab; v += 4 * S) {
+        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
+        mb_take(x0, v, bv, best);
+        mb_take(x1, v + S, bv, best);
+        mb_take(x2, v + 2 * S, bv, best);
+        mb_take(x3, v + 3 * S, bv, best);
+    }
+    for (; v < n_vocab; v += S) mb_take(l[v], v, bv, best);
+    for (int off = 16; off > 0; off >>= 1)
+        mb_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = best; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8 ? sv[lane] : __int_as_float(0xff800000);
+        best = lane < 8 ? si[lane] : n_vocab;
+        for (int off = 4; off > 0; off >>= 1)
+            mb_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        if (lane == 0) {
+            pval[tok * kMbAmCtas + cta] = bv;
+            pidx[tok * kMbAmCtas + cta] = best;
+        }
+    }
+}
+
+__global__ void sampler_greedy_mb_pass2_kernel(const float* __restrict__ pval, const int* __restrict__ pidx,
+                                               int n_vocab, int* __restrict__ out) {
+    const int tok = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    float bv = lane < kMbAmCtas ? pval[tok * kMbAmCtas + lane] : __int_as_float(0xff800000);
+    int best = lane < kMbAmCtas ? pidx[tok * kMbAmCtas + lane] : n_vocab;
+    for (int off = 8; off > 0; off >>= 1)
+        mb_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+    if (lane == 0) out[tok] = (best < n_vocab) ? best : 0;
+}
+
+__global__ void sampler_greedy_top_prob_mb_pass2_kernel(const float* __restrict__ logits,
+                                                        const float* __restrict__ pval, const int* __restrict__ pidx,
+                                                        int n_vocab, const int32_t* __restrict__ map,
+                                                        int* __restrict__ out, float* __restrict__ probs) {
+    __shared__ int pick;
+    __shared__ float part[32];
+    const int tok = blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (tid < 32) {
+        float bv = tid < kMbAmCtas ? pval[tok * kMbAmCtas + tid] : __int_as_float(0xff800000);
+        int best = tid < kMbAmCtas ? pidx[tok * kMbAmCtas + tid] : n_vocab;
+        for (int off = 8; off > 0; off >>= 1)
+            mb_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        if (tid == 0) pick = (best < n_vocab) ? best : 0;
+    }
+    __syncthreads();
+    const int id = pick;
+    const float* l = logits + (size_t) tok * n_vocab;
+    const float m = l[id];
+    float s = 0.0f;
+    for (int i = tid; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((tid & 31) == 0) part[tid >> 5] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
+        probs[tok] = 1.0f / tot;
+        out[tok] = map != nullptr ? map[id] : id;
+    }
+}
+
 /// ids[t] = table[ids[t]]: the last step of sample_greedy_top_prob, unfused.
 __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);

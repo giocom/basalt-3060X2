@@ -396,11 +396,11 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count, bool 
             f((int64_t) ((xq2_b + 3) / 4));
             if (m_.has_stq_layers()) {
                 const int64_t L = g_.n_latent, F = g_.n_ff_exp;
-                for (int i = 0; i < 2; ++i) {
+                for (int i = 0; i < kStqDqSlots; ++i) {
                     f((int64_t) (((size_t) 2 * F * L * 2 + 3) / 4));
                     f((int64_t) (((size_t) L * F * 2 + 3) / 4));
-                    f((int64_t) ((p_stride + 3) / 4));
                 }
+                for (int i = 0; i < 2; ++i) f((int64_t) ((p_stride + 3) / 4));
                 f((int64_t) (((size_t) kStqChunkRows * 2 * F * 4 + 3) / 4));
             }
         }
@@ -484,11 +484,11 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count, bool 
         b.xq2 = mdev(xq2_b);
         if (m_.has_stq_layers()) {
             const int64_t L = g_.n_latent, F = g_.n_ff_exp;
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < kStqDqSlots; ++i) {
                 b.stq_dq_gu[i] = mdev((size_t) 2 * F * L * 2);
                 b.stq_dq_dn[i] = mdev((size_t) L * F * 2);
-                b.stq_stage_dev[i] = (uint8_t*) mdev(p_stride);
             }
+            for (int i = 0; i < 2; ++i) b.stq_stage_dev[i] = (uint8_t*) mdev(p_stride);
             b.stq_gu = mdev((size_t) kStqChunkRows * 2 * F * 4);
         }
     }
@@ -559,9 +559,11 @@ void Session::use(const Bufs& b) {
 #if BASALT_CUDA_CC < 90
     for (int i = 0; i < 2; ++i) {
         stage_[i].blobs = b.stage_blobs[i];
+        stq_stage_[i].blobs = b.stq_stage_dev[i];
+    }
+    for (int i = 0; i < kStqDqSlots; ++i) {
         stq_dq_gu_[i] = (uint16_t*) b.stq_dq_gu[i];
         stq_dq_dn_[i] = (uint16_t*) b.stq_dq_dn[i];
-        stq_stage_[i].blobs = b.stq_stage_dev[i];
     }
     xq1_ = b.xq1;
     xq2_ = b.xq2;
