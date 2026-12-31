@@ -66,7 +66,34 @@ size_t sampler_wide_bytes(int n_vocab) {
     return n_vocab > 0 ? wide_set_bytes(n_vocab, temp) : 0;
 }
 
+static bool greedy_mb_scratch(int dev, cudaStream_t cs, GreedyMbScratch& out) {
+    static std::mutex mu;
+    static GreedyMbScratch slots[64] = {};
+    if (dev < 0 || dev >= 64) return false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (slots[dev].val) { out = slots[dev]; return true; }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cs && cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+    const size_t n = (size_t) kMbMaxTokens * kMbAmCtas;
+    void *pv = nullptr, *pi = nullptr;
+    if (cudaMalloc(&pv, n * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&pi, n * sizeof(int)) != cudaSuccess) {
+        if (pv) cudaFree(pv);
+        if (pi) cudaFree(pi);
+        cudaGetLastError();
+        return false;
+    }
+    slots[dev] = {(float*) pv, (int*) pi};
+    out = slots[dev];
+    return true;
+}
+
 bool sampler_wide_reserve(int n_vocab, void* stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        GreedyMbScratch s{};
+        (void) greedy_mb_scratch(dev, (cudaStream_t) stream, s);
+    }
     WideBuffers w{};
     return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
 }
@@ -104,7 +131,16 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        if (n_vocab < 4096 || n_tokens > kMbMaxTokens) return false;
+        const cudaStream_t cs = (cudaStream_t) stream;
+        GreedyMbScratch sc{};
+        if (!greedy_mb_scratch(dev, cs, sc)) return false;
+        sampler_greedy_mb_pass1_kernel<<<dim3(kMbAmCtas, (unsigned) n_tokens, 1), kMbAmThreads, 0, cs>>>(
+            logits, n_vocab, sc.val, sc.idx);
+        sampler_greedy_mb_pass2_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(sc.val, sc.idx, n_vocab, out);
+        return cudaGetLastError() == cudaSuccess;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
@@ -147,7 +183,17 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        if (n_vocab < 4096 || n_tokens > kMbMaxTokens) return false;
+        const cudaStream_t cs = (cudaStream_t) stream;
+        GreedyMbScratch sc{};
+        if (!greedy_mb_scratch(dev, cs, sc)) return false;
+        sampler_greedy_mb_pass1_kernel<<<dim3(kMbAmCtas, (unsigned) n_tokens, 1), kMbAmThreads, 0, cs>>>(
+            logits, n_vocab, sc.val, sc.idx);
+        sampler_greedy_top_prob_mb_pass2_kernel<<<(unsigned) n_tokens, kAmThreads, 0, cs>>>(
+            logits, sc.val, sc.idx, n_vocab, map, out, probs);
+        return cudaGetLastError() == cudaSuccess;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
                                              probs);

@@ -127,7 +127,7 @@ struct Bufs {
     // Prompt-only staging & STQ dequant workspaces moved out of permanent Scratch so decode reclaims ~270 MiB/card.
     uint8_t* stage_blobs[2] = {nullptr, nullptr};
     void *xq1 = nullptr, *xq2 = nullptr;
-    void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
+    void *stq_dq_gu[kStqDqSlots] = {}, *stq_dq_dn[kStqDqSlots] = {};
     void* stq_gu = nullptr;
     uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
 #endif
