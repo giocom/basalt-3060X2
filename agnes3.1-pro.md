@@ -118,3 +118,88 @@ CACHE_EVICTION=value
 
 ### 참고: `Agnes-3.1-Pro-EXL3-z256-Basalt` 호환성
 - `d0p3/Agnes-3.1-Pro-EXL3-z256-Basalt` (`94.98 GiB`, EXL3 `mul1` 평균 3.48 bpw, 고유 전문가 `49.37 GiB`) 역시 동일한 56레이어(`24..31 == 20..23`) 구조이며 `basalt-3060X2`의 `qwen4exp` EXL3 GPU/Peer/CPU 커널 및 본 PR의 루프 레이어 자동 중복 제거(`-9.45 GiB` 절감)가 그대로 동작합니다. 다운로드 후 `MODEL=Agnes-3.1-Pro-EXL3-z256`으로 교체하면 바로 기동할 수 있습니다.
+
+---
+
+## 5. `sm_86` 무손실 디코드·프리필 3단계 최적화 (`3fdaa90aa` ~ `719987c0b`)
+
+`Agnes-3.1-Pro-NVFP4.basalt` (`vx-p6-ko-dflash2-gen3` 한국어 DFlash2 드래프터 패치 적용)를 대상으로 2× RTX 3060 12GB(`sm_86`)에서 **100% 무손실** 엔진 최적화를 3단계로 구현·검증·운영 반영했습니다.
+
+### 5.1 적용된 커밋 (`basalt-3060X2/main`, 최신 `719987c0b`)
+1. **Phase 1 — DFlash2 드래프트 고속화 (`3fdaa90aa`)**:
+   - `Q8_0` 2-bit screened top-16 드래프트 헤드 + solo/batch CUDA Graph 캡처(101 노드).
+   - 텍스트 기반 `--draft-vocab` 로더 및 한국어 DFlash2 어휘 목록 `data/draft-vocab/agnes31-ko-dflash2.txt` (30,936 IDs, 전체 248,320 대비 `~8×` 축소).
+   - `--exp df2_block=N` 드래프트 블록 길이 오버라이드 지원.
+   - 효과: 드래프트 지연 `8.70 ms → 2.51 ms` (`b16`) / `1.99 ms` (`b8`), GPU0 캐시 슬롯 `2,045 → 2,124` (`+79` 슬롯).
+2. **Phase 2 — Verifier `hc_fused_ada` 활성화 (`2d20bf58c`)**:
+   - `sm_86+` 검증 경로(`verify/`)에 `hc_fused_ada_read` 연결 (`verify_hc_ada=1` 기본 ON, `glue_on`/`sh_read`/`mid_chain_ada` 보존).
+   - 효과: `T=6..8` verify 윈도우 `-3.7 ~ -6.0 ms` 단축, Phase 1+2 + `df2_block=8`에서 `conv 37.3 → 45 t/s (+20.6%)`, `prose 33.6 → 39 t/s (+16.1%)`.
+3. **Phase 3 — NVFP4 프리필 최적화 및 `prompt_split` auto 버그 수정 (`eeb3c6f08`)**:
+   - INT8 Tensor Core 융합 MoE 커널 `v2_kernel<T_NVFP4>` (`table4_half` + `__constant__ float k_nvfp4_scale[128]` LUT, `fused_nvfp4=1` 기본 ON on `CC < 100`): 단일 레이어 512 전문가 커널 속도 MMQ 대비 **`1.24× ~ 1.73×` 고속화** (`T=2048: 27.07 → 15.65 ms`, `T=8448: 55.93 → 42.27 ms`, `T=16384: 92.39 → 74.48 ms`; `v2 vs MMQ rel RMS 7.39e-05`, permutation invariance `0 / 1,868,800` 차이).
+   - `layout.cpp`: `!mmq_plan().fallback`일 때 미사용 `dq_gu`/`dq_d` 버퍼 제거 (`-78.6 MiB`) → auto 청크 `12,800 → 16,384` 확장.
+   - `expert_fused.cpp`: 배치당 1회 `cudaEventRecord` 및 `per = min(ring/3, 32)` 배치 파이프라인 최적화.
+   - `load/prompt_split.cpp`: `o.prefill_auto == true`일 때 `o.prefill_chunk` 미확정(`65536`)으로 인해 멀티 GPU `prompt split`이 꺼지던 버그 수정 (`startup_read_cap()` 도입 → CUDA1 `layers 28-55` 정상 활성화).
+   - 효과 (`basalt-bench -p 16384,32768 --seed 42`):
+     - **`pp16384`**: `1,102 t/s` → **`1,419 t/s` (`+28.8%`)**
+     - **`pp32768`**: `1,149 t/s` → **`1,790 t/s` (`+55.8%`)**
+4. **Docker Compose 연동 (`719987c0b`)**:
+   - `docker-compose.yml`에 `DRAFT_VOCAB` (`/opt/basalt/data/draft-vocab/<name>` 자동 매핑) 및 `EXP_FLAGS` (`eng["exp"]`) 환경변수 추가.
+
+### 5.2 단위 테스트 · 100% 무손실 검증 · 라이브 한국어 실측
+- **단위 테스트 전부 PASS**: `qwen4exp_dflash2_checks_test`, `qwen4exp_draft_list_test`, `qwen4exp_dflash2_proposal_test`, `prompt_split_state_test` (26개 구성), `prefill_layout_test` (5모드 `12,554` 케이스 0 실패), `prefill_fused_iq_test --only=NVFP4`.
+- **100% 무손실 그리디 패리티** (`--greedy --adapt-every 0`, `ROUTE_PRIOR` 미적용):
+  - `all_on` (Phase 1+2+3 + `--draft-vocab`) vs `--spec 0` (드래프트/최적화 전부 OFF 기준선): `short` **48/48 토큰 완전 일치**, `long8k` **8/8 토큰 완전 일치**.
+- **라이브 한국어 3종 검증** (`basalt:sm86` `a652f06d4e34`, `ROUTE_PRIOR=0.25`, `DRAFT_VOCAB=agnes31-ko-dflash2.txt`, `EXP_FLAGS=df2_block=8`, 콜드 스타트 직후):
+  - `KO-tech`: `34.8 t/s`, `acc=52%`, `dl=1.7`, `hit=75.2%`
+  - `KO-code`: `38.1 t/s`, `acc=54%`, `dl=2.0`, `hit=71.9%`
+  - `KO-prose`: `33.4 t/s`, `acc=42%`, `dl=1.5`, `hit=76.0%`
+
+### 5.3 현재 운영 `.env-agnes31-pro` 추가 항목 및 `ROUTE_PRIOR` 선택 가이드
+```dotenv
+# 100% 무손실 최적화 옵션 (권장)
+DRAFT_VOCAB=agnes31-ko-dflash2.txt
+EXP_FLAGS=df2_block=8
+
+# 선택적 근사 가속 옵션 (유손실): VRAM 상주 전문가로 라우팅을 약간 편향
+# 100% 원본 품질(완전 무손실)을 원하면 아래 줄을 주석 처리(#ROUTE_PRIOR=0.25) 후 재기동
+ROUTE_PRIOR=0.25
+```
+- `DRAFT_VOCAB` + `EXP_FLAGS=df2_block=8` + Phase 1/2/3 엔진 최적화는 **100% 무손실**입니다(`ROUTE_PRIOR` 없이도 `pp16384 1,419 t/s`, `pp32768 1,790 t/s`, `tg conv 45 t/s`, `tg prose 39 t/s`).
+- `ROUTE_PRIOR=0.25`는 캐시 적중률을 높여 디코드 속도를 추가로 올리지만 라우팅을 미세하게 변경하는 **유손실(근사) 옵션**입니다.
+
+---
+
+## 6. `basalt-bench` 실행 방법
+
+> **주의**: `basalt-bench`는 두 장의 RTX 3060 VRAM과 RAM(~111 GiB)을 모두 사용하므로, 실행 전 운영 `basalt` 컨테이너를 반드시 중지(`docker stop basalt`)하고 종료 후 다시 시작(`docker start basalt`)하세요. 엔진 옵션은 반드시 `--` 구분자 뒤에 전달합니다.
+
+### 6.1 Docker 이미지(`basalt:sm86`)로 실행 (권장)
+
+**① 100% 무손실 풀 벤치마크 (프리필 16K/32K + 디코드 `conv/struct/prose`)**
+```bash
+cd /mnt2/basalt
+docker stop basalt
+
+docker run --rm --gpus all --ipc=host   --ulimit memlock=-1 --ulimit stack=67108864   -v /mnt2/basalt/models:/models:ro   -v /mnt2/basalt/data/profiles:/opt/basalt/data/profiles:ro   -v /tmp/bench_logs:/tmp/bench_logs   --entrypoint /opt/basalt/bin/basalt-bench   basalt:sm86   --model /models/Agnes-3.1-Pro-NVFP4.basalt   -p 16384,32768 -t conv,struct,prose --seed 42   --logs /tmp/bench_logs   --   --kv int8 --gpu 0,1 --gpu-mode peer   --vram-reserve-mib 400 --peer-reserve-mib 600   --expert-profile /opt/basalt/data/profiles/qwen4exp-56x512.prof   --ple-io ram   --draft-vocab /opt/basalt/data/draft-vocab/agnes31-ko-dflash2.txt   --exp df2_block=8
+
+docker start basalt
+```
+
+**② `ROUTE_PRIOR=0.25` 포함 비교 측정**
+- 위 명령의 맨 끝에 `--route-prior 0.25`만 추가하면 됩니다.
+
+**③ 프리필만 빠르게 측정 / 디코드만 측정**
+- 프리필만: `-p 16384,32768` (`-t ...` 생략)
+- 디코드만: `-t conv,struct,prose` (`-p ...` 생략)
+- 상세 엔진 로그 확인: `/tmp/bench_logs/engine.log`
+
+### 6.2 호스트 빌드 바이너리(`/mnt2/basalt-v090`)로 직접 실행
+```bash
+docker stop basalt
+cd /mnt2/basalt-v090
+
+./bin/basalt-bench   --model /mnt2/basalt/models/Agnes-3.1-Pro-NVFP4.basalt   -p 16384,32768 -t conv,struct,prose --seed 42   --logs /tmp/bench_agnes   --   --kv int8 --gpu 0,1 --gpu-mode peer   --vram-reserve-mib 400 --peer-reserve-mib 600   --expert-profile /mnt2/basalt/data/profiles/qwen4exp-56x512.prof   --ple-io ram   --draft-vocab /mnt2/basalt-v090/data/draft-vocab/agnes31-ko-dflash2.txt   --exp df2_block=8
+
+docker start basalt
+```
+
