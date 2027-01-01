@@ -85,6 +85,7 @@ int decode(Context& context) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
         vh.n_slots = xcache.slots();
+        vh.layer_alias = (srcp != nullptr && srcp->has_layer_aliases()) ? srcp->layer_aliases().data() : nullptr;
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
@@ -166,6 +167,7 @@ int decode(Context& context) {
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (srcp != nullptr && srcp->canon_layer(l) != l) continue;
                 cand.clear();
                 vict.clear();
                 const float* u = drive.d.usage.data() + l * g.n_expert;

@@ -25,6 +25,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
+    const int32_t* layer_alias = nullptr; ///< optional [n_layers] canonical layer index for looped-layer dedup
     uint8_t* routing = nullptr;  ///< optional CLI trace: per layer, the window's ids followed by its weights
 };
 

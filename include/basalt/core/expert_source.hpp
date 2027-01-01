@@ -66,7 +66,8 @@ bool make_cache_complement_plan(
     const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err,
-    const std::vector<uint64_t>* expert_bytes = nullptr);
+    const std::vector<uint64_t>* expert_bytes = nullptr,
+    const std::vector<int32_t>* layer_alias = nullptr);
 
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
 const uint8_t* cache_complement_blob_or_fallback(
@@ -201,6 +202,15 @@ public:
     virtual bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
         (void) pairs; (void) n; return false;
     }
+
+    /// Looped-layer expert weight deduplication: maps a logical layer to its canonical layer (<= layer)
+    /// whose expert weight bytes are bit-for-bit identical. Identity by default.
+    virtual int64_t canon_layer(int64_t layer) const { return layer; }
+    virtual bool has_layer_aliases() const { return false; }
+    virtual const std::vector<int32_t>& layer_aliases() const {
+        static const std::vector<int32_t> kEmpty;
+        return kEmpty;
+    }
 };
 
 /// Queues in `reads` the copies of the pairs' blobs into the cache's slots (`slots[i]` for `pairs[i]`) on `device`: a
@@ -267,6 +277,10 @@ public:
     /// The size check is not a formality: a short file would fault at the END of a long sequence, and an over-long one
     /// means the file is not the one the geometry came from.  Refuses with the two numbers.
     bool open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// Scans the opened expert layers for bit-for-bit identical looped layers and aliases each duplicate to its
+    /// earliest canonical layer (respecting `layer_group` when given, so pipeline stages never alias across cards).
+    /// Controlled by BASALT_DEDUP_LOOPED_LAYERS (default on; set "0" to disable). Returns deduplicated layer count.
+    int64_t detect_layer_aliases(const std::vector<int32_t>* layer_group = nullptr);
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open as a
     /// fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -344,6 +358,7 @@ public:
     /// survives later RAM homes, e.g. across SLEEP/WAKE).
     bool quota_reserved(int64_t layer, int64_t expert) const {
         if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+        layer = canon_layer(layer);
         const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         return i < complement_reserved_.size() && complement_reserved_[i] != 0;
     }
@@ -447,6 +462,13 @@ public:
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
     int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+    int64_t canon_layer(int64_t layer) const override {
+        return (has_layer_aliases_ && layer >= 0 && (size_t) layer < canon_layer_.size())
+                   ? (int64_t) canon_layer_[(size_t) layer]
+                   : layer;
+    }
+    bool has_layer_aliases() const override { return has_layer_aliases_; }
+    const std::vector<int32_t>& layer_aliases() const override { return canon_layer_; }
 
 private:
     struct AdviseWorker;
@@ -477,6 +499,8 @@ private:
     int64_t n_expert_ = 0;
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
+    std::vector<int32_t> canon_layer_;
+    bool has_layer_aliases_ = false;
     /// v8: [layer * n_expert + expert] exact bytes and offsets inside the layer; empty for a uniform model.
     std::vector<uint64_t> expert_bytes_, expert_off_;
     void* complement_arena_ = nullptr;

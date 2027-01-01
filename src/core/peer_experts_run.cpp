@@ -57,6 +57,7 @@ void tile_experts(const basalt::kernels::NativeExpertLayout& L, int n_expert, co
 
 bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups,
                        int& rows, std::string& err) {
+    layer = canon_layer(layer);
     row_of_.clear();
     plan_experts_.clear();
     groups = rows = 0;

@@ -62,17 +62,33 @@ bool Verifier::dm_sync(std::string& err) {
                                                                                     : (size_t) slot * hits_.blob))
                          : 0ull;
     };
+    auto mirror_res = [&](const int32_t* raw, std::vector<int32_t>& buf) -> const int32_t* {
+        if (hits_.layer_alias == nullptr || g_ == nullptr) return raw;
+        const int64_t nl = g_->n_layers, ne = g_->n_expert;
+        if ((size_t) (nl * ne) != LE) return raw;
+        buf.resize(LE);
+        std::memcpy(buf.data(), raw, LE * sizeof(int32_t));
+        for (int64_t l = 0; l < nl; ++l) {
+            const int32_t cl = hits_.layer_alias[l];
+            if (cl != l && cl >= 0 && cl < nl)
+                std::memcpy(buf.data() + (size_t) l * (size_t) ne,
+                            raw + (size_t) cl * (size_t) ne,
+                            (size_t) ne * sizeof(int32_t));
+        }
+        return buf.data();
+    };
+    const int32_t* const eff0 = mirror_res(hits_.h_res, d->eff0);
     std::vector<uint32_t>& ch = d->put_i;
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    const bool moved0 = std::memcmp(eff0, d->shadow0.data(), LE * 4) != 0;
     bool put0 = false;
     if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
         rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
         tp.tab = d->ptab0;
         const OnDevice on(device_);
-        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
+        const TablePuts r = publish_table_puts(eff0, d->shadow0, slot_addr0, rp, tp, ch,
                                                [&](const basalt::kernels::DmTablePut& p) {
                                                    return basalt::kernels::dec_moe_table_put(p, cs_);
                                                });
@@ -83,7 +99,7 @@ bool Verifier::dm_sync(std::string& err) {
         put0 = r == TablePuts::Published;
         if (put0) decode_events().tag(1u << 4);
     }
-    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
+    const bool up0 = moved0 && !put0 && span(eff0, d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;
@@ -107,7 +123,7 @@ bool Verifier::dm_sync(std::string& err) {
     }
     ch.clear();
     if (d->pdev >= 0) {
-        const int32_t* now = peer_->residency().data();
+        const int32_t* now = mirror_res(peer_->residency().data(), d->eff1);
         if (std::memcmp(now, d->shadow1.data(), LE * 4) != 0)
             for (size_t i = 0; i < LE; ++i)
                 if (now[i] != d->shadow1[i]) ch.push_back((uint32_t) i);
@@ -150,7 +166,7 @@ bool Verifier::dm_sync(std::string& err) {
     // further peers: pageable sources, so each copy has taken its bytes when the call returns
     for (DecMoe::XPeer& x : d->xp) {
         ch.clear();
-        const int32_t* now = x.peer->residency().data();
+        const int32_t* now = mirror_res(x.peer->residency().data(), d->eff1);
         if (std::memcmp(now, x.shadow.data(), LE * 4) != 0)
             for (size_t i = 0; i < LE; ++i)
                 if (now[i] != x.shadow[i]) ch.push_back((uint32_t) i);

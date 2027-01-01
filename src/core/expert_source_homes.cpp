@@ -125,6 +125,7 @@ void FileExpertSource::homes_abort() {
 
 bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    layer = canon_layer(layer);
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement || complement_offsets_[i] < homes_start())
         return false;
@@ -221,10 +222,12 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     if (usable <= extra) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
-    for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
+    for (int32_t l = 0; l < (int32_t) n_layers_; ++l) {
+        if (canon_layer(l) != l) continue;
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
+    }
     const uint64_t keep = file_cache_keep(hm, ram_res, pin, extra, want, file_cache_);
     const uint64_t room =
         ram_tier_room(usable, extra + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
@@ -235,6 +238,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     uint64_t total = 0;
     auto consider = [&](int32_t l, int32_t e) {
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return true;
+        l = (int32_t) canon_layer(l);
         const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
         if (seen[i]) return true;
         seen[i] = 1;
@@ -248,8 +252,10 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     };
     bool more = true;
     for (const auto& pr : rank) if (!(more = consider(pr.first, pr.second))) break;
-    for (int32_t l = 0; more && l < (int32_t) n_layers_; ++l)
+    for (int32_t l = 0; more && l < (int32_t) n_layers_; ++l) {
+        if (canon_layer(l) != l) continue;
         for (int32_t e = 0; more && e < (int32_t) n_expert_; ++e) more = consider(l, e);
+    }
     if (total == 0) return 0;
     void* arena = nullptr;
     const uint8_t* device = nullptr;
@@ -305,12 +311,14 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     return index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement;
 }
 
 bool FileExpertSource::resident_in_top_up(int64_t layer, int64_t expert) const {
     if (!has_resident(layer, expert)) return false;
+    layer = canon_layer(layer);
     const uint64_t off = complement_offsets_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
     return off >= complement_bytes_ && off < homes_start();
 }
@@ -351,6 +359,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
 
 uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expert) {
     if (!complement_ready_ || layer < 0 || layer >= n_layers_) return nullptr;
+    layer = canon_layer(layer);
     const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert) : layer_blob_bytes_[(size_t) layer];
     size_t pick = spare_free_.size();
     bool pick_non_home = false;
@@ -382,6 +391,7 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expe
 
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
+    layer = canon_layer(layer);
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     const uint64_t need = blob_bytes_at(layer, out);
     if (auto it = spare_cap_.find(off); it != spare_cap_.end() && it->second < need) return false;
@@ -394,6 +404,7 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
 
 bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     if (!complement_ready_ || layer < 0 || in < 0 || layer >= n_layers_ || in >= n_expert_) return false;
+    layer = canon_layer(layer);
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
@@ -410,12 +421,14 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
 
 bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const {
     if (bytes == nullptr || layer < 0 || layer >= n_layers_) return false;
+    layer = canon_layer(layer);
     std::vector<uint8_t> f((size_t) blob_bytes_at(layer, expert));
     return copy_from_files(layer, expert, f.data()) && std::memcmp(f.data(), bytes, f.size()) == 0;
 }
 
 void FileExpertSource::spare_return(int64_t layer, uint64_t off) {
     if (layer < 0 || layer >= n_layers_) return;
+    layer = canon_layer(layer);
     uint64_t cap = layer_blob_bytes_[(size_t) layer];
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
@@ -431,6 +444,7 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q) const {
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
+    layer = canon_layer(layer);
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (complement_shared_.valid() && complement_offsets_[i_in] < complement_bytes_) return false;

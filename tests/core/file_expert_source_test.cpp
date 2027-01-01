@@ -256,6 +256,15 @@ void test_complement_plan() {
     const auto cuts = basalt::core::ram_pin_slices(starts, bytes, page, 2 * page);
     require(cuts == std::vector<uint64_t>({0, 2 * page, 5 * page, 7 * page, 8 * page}),
             "mixed expert sizes removed registration cuts");
+
+    // Looped-layer deduplication: alias layers (layer_alias[l] != l) allocate 0 complement bytes.
+    const std::vector<int32_t> aliases{0, 1, 0};
+    require(make_cache_complement_plan(3, 2, {4, 6, 4}, {{0, 1}}, {{1, 0}}, offsets, bytes, error, nullptr, &aliases),
+            error);
+    require(bytes == 10 &&
+                offsets == std::vector<uint64_t>{0, kNoCacheComplement, kNoCacheComplement, 4, kNoCacheComplement,
+                                                 kNoCacheComplement},
+            "layer_alias did not omit duplicate looped layer from cache complement plan");
 }
 
 void test_resident_lend_region() {

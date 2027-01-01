@@ -213,8 +213,21 @@ int token_path(Context& context) {
     // The residency table is read by kernels on non-blocking streams, which do not order against the legacy stream a
     // plain pageable copy runs on, and such a copy can return before its data lands: each upload waits for its own
     // copy on the current device's legacy stream.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
-        const cudaError_t e = basalt::core::device_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    auto res_put = [&host_res, &srcp, &g](int32_t* dst) -> cudaError_t {
+        const int32_t* ptr = host_res.data();
+        std::vector<int32_t> mirrored;
+        if (srcp != nullptr && srcp->has_layer_aliases() && host_res.size() == (size_t) (g.n_layers * g.n_expert)) {
+            mirrored = host_res;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const int64_t cl = srcp->canon_layer(l);
+                if (cl != l)
+                    std::memcpy(mirrored.data() + (size_t) l * (size_t) g.n_expert,
+                                host_res.data() + (size_t) cl * (size_t) g.n_expert,
+                                (size_t) g.n_expert * sizeof(int32_t));
+            }
+            ptr = mirrored.data();
+        }
+        const cudaError_t e = basalt::core::device_copy(dst, ptr, host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
     };
     int32_t* d_res = nullptr;

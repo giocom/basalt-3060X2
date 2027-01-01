@@ -59,6 +59,59 @@ int sources(Context& context) {
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }
+        std::vector<int32_t> layer_group;
+        if (context.multi_gpu != nullptr && *context.multi_gpu && context.split_at != nullptr && !context.split_at->empty()) {
+            layer_group.resize((size_t) g.n_layers, 0);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                int32_t st = 0;
+                while ((size_t) st < context.split_at->size() && l >= (*context.split_at)[(size_t) st]) ++st;
+                layer_group[(size_t) l] = st;
+            }
+        }
+        const int64_t dedup = src.detect_layer_aliases(layer_group.empty() ? nullptr : &layer_group);
+        if (dedup > 0) {
+            if (context.expert_total_bytes != nullptr) *context.expert_total_bytes = src.expert_bytes();
+            if (context.profile != nullptr && !context.profile->empty()) {
+                auto& profile = *context.profile;
+                const size_t total = (size_t) g.n_layers * (size_t) g.n_expert;
+                std::vector<double> score(total, 0.0);
+                std::vector<size_t> first_rank(total, profile.size());
+                std::vector<uint8_t> seen(total, 0);
+                for (size_t r = 0; r < profile.size(); ++r) {
+                    const int64_t l = profile[r].first, e = profile[r].second;
+                    if (l < 0 || e < 0 || l >= g.n_layers || e >= g.n_expert) continue;
+                    const int64_t cl = src.canon_layer(l);
+                    const size_t idx = (size_t) cl * (size_t) g.n_expert + (size_t) e;
+                    score[idx] += 1.0 / (double) (r + 64);
+                    if (r < first_rank[idx]) first_rank[idx] = r;
+                    seen[idx] = 1;
+                }
+                std::vector<std::pair<int32_t, int32_t>> dedup_profile;
+                dedup_profile.reserve(total);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    if (src.canon_layer(l) != l) continue;
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                        if (seen[idx]) dedup_profile.emplace_back((int32_t) l, (int32_t) e);
+                    }
+                }
+                std::sort(dedup_profile.begin(), dedup_profile.end(), [&](const auto& a, const auto& b) {
+                    const size_t ia = (size_t) a.first * (size_t) g.n_expert + (size_t) a.second;
+                    const size_t ib = (size_t) b.first * (size_t) g.n_expert + (size_t) b.second;
+                    if (score[ia] != score[ib]) return score[ia] > score[ib];
+                    if (first_rank[ia] != first_rank[ib]) return first_rank[ia] < first_rank[ib];
+                    return a < b;
+                });
+                const size_t before = profile.size();
+                profile.swap(dedup_profile);
+                if (o.peer_device >= 1 && o.peer_devices.size() == 1 && o.gpus.given.size() == 2) {
+                    size_t at = 0, fill = 0;
+                    (void) peer_hot_share_order(profile, o.gpus.given[1], at, fill);
+                }
+                basalt::log::info("basalt generate", "deduplicated expert profile: %zu -> %zu unique canonical pairs",
+                                  before, profile.size());
+            }
+        }
         basalt::log::info("basalt generate", "experts via mmap%s",
                           o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
         srcp = &src;

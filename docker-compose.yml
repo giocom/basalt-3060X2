@@ -20,6 +20,7 @@ services:
       - ${MODELS_DIR:-/mnt2/basalt/models}:/models:ro
       - ./basalt_config.json:/data/basalt_config.json:ro
       - ./data/control-vectors:/data/control-vectors:ro
+      - ./data/profiles:/opt/basalt/data/profiles:ro
       - ${CACHE_DIR:-./cache}:/data/.cache/basalt
       - /etc/localtime:/etc/localtime:ro
     environment:
@@ -131,7 +132,7 @@ services:
             gpu_mode_str = gpu_mode
         mdl["max-context"] = max_len
         is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
-        is_qwen4 = "qwen4" in m.lower()
+        is_qwen4 = "qwen4" in m.lower() or "agnes" in m.lower()
         is_deepseek = "deepseek" in m.lower()
         is_glm = "glm" in m.lower()
         is_mistral5 = "mistral5" in m.lower() or "nemochonk" in m.lower()

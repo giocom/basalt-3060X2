@@ -85,7 +85,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
                 t.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {
-                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                const int32_t rs = m.cache ? m.res_slot(l, e) : -1;
                 if (rs < 0) {
                     err = "prefill: an expert is neither resident nor streamed";
                     return false;

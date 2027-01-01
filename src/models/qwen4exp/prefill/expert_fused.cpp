@@ -35,7 +35,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
                 b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {                  // not streamed: resident (the walk streams all others)
-                const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                const int32_t rs = m.res_slot(l, e);
                 if (rs < 0) {
                     err = "prefill: an expert is neither resident nor streamed";
                     return false;

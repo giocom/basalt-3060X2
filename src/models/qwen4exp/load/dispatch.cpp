@@ -93,12 +93,13 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
+            const int64_t cl = srcp != nullptr ? srcp->canon_layer(l) : l;
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
-                const size_t i = (size_t) (l * g.n_expert + e);
+                const size_t i = (size_t) (cl * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
-                for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
-                if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(l, e) >= 0;
+                for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(cl, e) >= 0;
+                if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(cl, e) >= 0;
                 bool on_peer = peer.valid() && peer.has(l, e);
                 for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
                 if (on_gpu) b_vram += blob;

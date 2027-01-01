@@ -21,9 +21,13 @@ struct SwapRankInput {
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    std::span<const int32_t> layer_alias{};
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
+    bool is_alias(int32_t l) const {
+        return !layer_alias.empty() && l >= 0 && (size_t) l < layer_alias.size() && layer_alias[(size_t) l] != l;
+    }
 };
 
 // A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
@@ -72,6 +76,7 @@ public:
         vict_.reserve(input.usage.size());
         once_.reserve(input.usage.size());
         for (int32_t l = 0; l < input.layers; ++l) {
+            if (input.is_alias(l)) continue;
             const size_t off = (size_t) l * input.experts;
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;
@@ -119,6 +124,7 @@ public:
         layer_cand_.reserve((size_t) input.experts);
         layer_vict_.reserve((size_t) input.experts);
         for (int32_t l = 0; l < input.layers; ++l) {
+            if (input.is_alias(l)) continue;
             layer_cand_.clear();
             layer_vict_.clear();
             const size_t off = (size_t) l * input.experts;

@@ -25,26 +25,40 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
-                            int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const std::vector<int32_t>* layer_alias) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f;
     constexpr size_t kSeedTop = 32;
     if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
-    std::vector<uint8_t> allow(hist.size(), 1);
+    std::vector<uint32_t> folded;
+    const std::vector<uint32_t>* hptr = &hist;
+    if (layer_alias != nullptr && !layer_alias->empty() && n_expert > 0) {
+        folded.assign(hist.size(), 0u);
+        for (size_t i = 0; i < hist.size(); ++i) {
+            if (hist[i] == 0) continue;
+            const int64_t l = (int64_t) i / n_expert, e = (int64_t) i % n_expert;
+            const int64_t cl = (l >= 0 && (size_t) l < layer_alias->size()) ? (int64_t) (*layer_alias)[(size_t) l] : l;
+            folded[(size_t) (cl * n_expert + e)] += hist[i];
+        }
+        hptr = &folded;
+    }
+    const std::vector<uint32_t>& h = *hptr;
+    std::vector<uint8_t> allow(h.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
-    for (size_t i = 0; i < hist.size(); ++i) {
+    for (size_t i = 0; i < h.size(); ++i) {
         // The return's slots already have owners. They do not compete for the prompt's seed for CPU experts.
-        if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
+        if (h[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
-        rank.emplace_back((float) hist[i] * (on_peer ? kPeerHeldWeight : 1.0f), i);
+        rank.emplace_back((float) h[i] * (on_peer ? kPeerHeldWeight : 1.0f), i);
     }
     const size_t k = std::min(rank.size(), kSeedTop);
     std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
     const float scale = (float) (kSeedTokens / (double) tokens);
-    for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+    for (size_t i = 0; i < h.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) h[i] : 0.0f);
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each
@@ -188,7 +202,9 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 
 SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    const std::span<const int32_t> aliases =
+        (srcp != nullptr && srcp->has_layer_aliases()) ? std::span<const int32_t>(srcp->layer_aliases()) : std::span<const int32_t>{};
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts, aliases};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -637,8 +653,13 @@ bool Engine::xq_drain() {
 }
 
 int Engine::init_tiers() {
-    all_experts_resident = tp.active || (!host_res.empty() &&
-        std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
+    bool all_canon_res = !host_res.empty();
+    for (int64_t l = 0; all_canon_res && l < g.n_layers; ++l) {
+        if (srcp != nullptr && srcp->canon_layer(l) != l) continue;
+        for (int64_t e = 0; e < g.n_expert; ++e)
+            if (host_res[(size_t) (l * g.n_expert + e)] < 0) { all_canon_res = false; break; }
+    }
+    all_experts_resident = tp.active || all_canon_res;
     if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 

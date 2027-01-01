@@ -47,7 +47,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
                 b.blob[e - e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
             } else {
-                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                const int32_t rs = m.cache ? m.res_slot(l, e) : -1;
                 if (rs < 0) {
                     if (m.tp_sync != nullptr && m.cache != nullptr) {
                         b.blob[e - e0] = m.cache->device_slot(0);   // masked out (cnt[e] == 0, never read)

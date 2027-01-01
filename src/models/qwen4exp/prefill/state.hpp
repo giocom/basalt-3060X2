@@ -38,6 +38,11 @@ struct Prefill::Impl {
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
     const int32_t* host_res = nullptr;
+    int64_t canon_layer(int64_t l) const { return src != nullptr ? src->canon_layer(l) : l; }
+    int32_t res_slot(int64_t l, int64_t e) const {
+        if (host_res == nullptr || g == nullptr) return -1;
+        return host_res[(size_t) canon_layer(l) * (size_t) g->n_expert + (size_t) e];
+    }
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset

@@ -197,7 +197,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             // Below the victim quota's floor, only the slot's own expert may refill it: a backed
             // substitute would spend the reserve the quota exists to keep.
             if (pick < 0 && slot < src.quota_floor_slots()) { keep_out.emplace_back(i, slot); continue; }
-            if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
+            if (pick < 0 && (srcp == nullptr || srcp->canon_layer(layer) == layer)) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);

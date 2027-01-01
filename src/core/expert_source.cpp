@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
@@ -44,7 +45,8 @@ bool make_cache_complement_plan(
     const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err,
-    const std::vector<uint64_t>* expert_bytes) {
+    const std::vector<uint64_t>* expert_bytes,
+    const std::vector<int32_t>* layer_alias) {
     offsets.clear();
     bytes = 0;
     err.clear();
@@ -93,6 +95,8 @@ bool make_cache_complement_plan(
 
     offsets.assign(count, kNoCacheComplement);
     for (int64_t layer = 0; layer < n_layers; ++layer) {
+        if (layer_alias != nullptr && (size_t) layer < layer_alias->size() && (*layer_alias)[(size_t) layer] != (int32_t) layer)
+            continue;
         const uint64_t blob_bytes = layer_blob_bytes[(size_t) layer];
         for (int64_t expert = 0; expert < n_expert; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert + (size_t) expert;
@@ -347,7 +351,167 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     expert_bytes_ = std::move(expert_bytes);
     expert_off_ = std::move(expert_off);
+    canon_layer_.resize((size_t) n_layers);
+    for (int64_t l = 0; l < n_layers; ++l) canon_layer_[(size_t) l] = (int32_t) l;
+    has_layer_aliases_ = false;
     return true;
+}
+
+int64_t FileExpertSource::detect_layer_aliases(const std::vector<int32_t>* layer_group) {
+    has_layer_aliases_ = false;
+    canon_layer_.resize((size_t) std::max<int64_t>(0, n_layers_));
+    for (int64_t l = 0; l < n_layers_; ++l) canon_layer_[(size_t) l] = (int32_t) l;
+    if (base_ == nullptr || !file_ || n_layers_ <= 1 || n_expert_ <= 0) return 0;
+    if (const char* env = std::getenv("BASALT_DEDUP_LOOPED_LAYERS")) {
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 || std::strcmp(env, "off") == 0) {
+            basalt::log::info("basalt", "FileExpertSource: looped-layer expert dedup disabled via BASALT_DEDUP_LOOPED_LAYERS=%s", env);
+            return 0;
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int fd = file_->fd();
+    if (fd < 0) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const bool have_fmt = (int64_t) lay.fmt.size() == n_layers_;
+    const bool use_group = layer_group != nullptr && (int64_t) layer_group->size() == n_layers_;
+
+    std::vector<uint64_t> layer_total((size_t) n_layers_, 0);
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        const uint64_t end = (l + 1 < n_layers_) ? layer_offsets_[(size_t) (l + 1)] : mapped_bytes_;
+        if (end < layer_offsets_[(size_t) l]) return 0;
+        layer_total[(size_t) l] = end - layer_offsets_[(size_t) l];
+    }
+
+    // Fast 3-point sample hash (start, middle, end; 64 KiB each) via pread_all (<5 ms on non-looped models).
+    constexpr uint64_t kSampleBytes = 65536;
+    std::vector<uint8_t> sbuf(kSampleBytes);
+    auto fnv1a_mix = [](uint64_t h, const uint8_t* p, uint64_t n) -> uint64_t {
+        for (uint64_t i = 0; i < n; ++i) {
+            h ^= (uint64_t) p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+    struct Sig {
+        int32_t group;
+        uint64_t total;
+        uint64_t blob;
+        uint64_t hash;
+        bool operator<(const Sig& o) const {
+            return std::tie(group, total, blob, hash) < std::tie(o.group, o.total, o.blob, o.hash);
+        }
+    };
+    std::map<Sig, std::vector<int32_t>> buckets;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        const uint64_t tot = layer_total[(size_t) l];
+        if (tot == 0) continue;
+        const uint64_t base_off = file_off_ + layer_offsets_[(size_t) l];
+        const uint64_t n = std::min<uint64_t>(tot, kSampleBytes);
+        const uint64_t pts[3] = {
+            0,
+            tot > n ? (tot - n) / 2 : 0,
+            tot > n ? (tot - n) : 0
+        };
+        uint64_t h = 14695981039346656037ull;
+        bool ok = true;
+        for (int p = 0; p < 3; ++p) {
+            if (!basalt::platform::pread_all(fd, sbuf.data(), n, base_off + pts[p])) { ok = false; break; }
+            h = fnv1a_mix(h, sbuf.data(), n);
+        }
+        if (!ok) continue;
+        const int32_t grp = use_group ? (*layer_group)[(size_t) l] : 0;
+        buckets[{grp, tot, layer_blob_bytes_[(size_t) l], h}].push_back((int32_t) l);
+    }
+
+    auto meta_compatible = [&](int32_t a, int32_t b) -> bool {
+        if (layer_total[(size_t) a] != layer_total[(size_t) b] ||
+            layer_blob_bytes_[(size_t) a] != layer_blob_bytes_[(size_t) b]) return false;
+        if (!expert_bytes_.empty()) {
+            const size_t oa = (size_t) a * (size_t) n_expert_;
+            const size_t ob = (size_t) b * (size_t) n_expert_;
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                if (expert_bytes_[oa + (size_t) e] != expert_bytes_[ob + (size_t) e] ||
+                    expert_off_[oa + (size_t) e] != expert_off_[ob + (size_t) e]) return false;
+            }
+        }
+        if (have_fmt) {
+            const auto& fa = lay.fmt[(size_t) a];
+            const auto& fb = lay.fmt[(size_t) b];
+            if (fa.gu_type != fb.gu_type || fa.up_type != fb.up_type || fa.d_type != fb.d_type ||
+                fa.n_embd != fb.n_embd || fa.n_ff != fb.n_ff || fa.gelu != fb.gelu ||
+                fa.swiglu_limit != fb.swiglu_limit || fa.gate_softcap != fb.gate_softcap ||
+                fa.up_softcap != fb.up_softcap || fa.relu2_cap != fb.relu2_cap) return false;
+        }
+        return true;
+    };
+
+    // Collect candidate pairs (canonical_candidate, alias_candidate) for full 100% byte-for-byte verification.
+    struct Cand { int32_t a, b; uint8_t match = 0; };
+    std::vector<Cand> cands;
+    for (const auto& [sig, members] : buckets) {
+        if (members.size() < 2) continue;
+        for (size_t i = 1; i < members.size(); ++i) {
+            if (meta_compatible(members[0], members[i])) cands.push_back({members[0], members[i], 0});
+        }
+    }
+    if (cands.empty()) return 0;
+
+    // Parallel full byte-for-byte verification across candidate pairs.
+    const size_t n_threads = std::min<size_t>(cands.size(), 8);
+    std::atomic<size_t> next_idx{0};
+    auto verify_worker = [&]() {
+        constexpr uint64_t kChunk = 4ull << 20;
+        std::vector<uint8_t> ba(kChunk), bb(kChunk);
+        for (;;) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= cands.size()) break;
+            const int32_t a = cands[idx].a, b = cands[idx].b;
+            const uint64_t tot = layer_total[(size_t) a];
+            const uint64_t off_a = file_off_ + layer_offsets_[(size_t) a];
+            const uint64_t off_b = file_off_ + layer_offsets_[(size_t) b];
+            bool same = true;
+            for (uint64_t pos = 0; pos < tot; pos += kChunk) {
+                const uint64_t n = std::min<uint64_t>(kChunk, tot - pos);
+                if (!basalt::platform::pread_all(fd, ba.data(), n, off_a + pos) ||
+                    !basalt::platform::pread_all(fd, bb.data(), n, off_b + pos) ||
+                    std::memcmp(ba.data(), bb.data(), (size_t) n) != 0) {
+                    same = false;
+                    break;
+                }
+            }
+            cands[idx].match = same ? 1 : 0;
+        }
+    };
+    if (n_threads <= 1) {
+        verify_worker();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) threads.emplace_back(verify_worker);
+        for (auto& th : threads) th.join();
+    }
+
+    int64_t dedup_layers = 0;
+    uint64_t saved_bytes = 0;
+    std::string mapping;
+    for (const Cand& c : cands) {
+        if (!c.match) continue;
+        canon_layer_[(size_t) c.b] = c.a;
+        ++dedup_layers;
+        saved_bytes += layer_total[(size_t) c.b];
+        if (!mapping.empty()) mapping += ", ";
+        mapping += std::to_string(c.b) + "->" + std::to_string(c.a);
+    }
+    if (dedup_layers > 0) {
+        has_layer_aliases_ = true;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        basalt::log::info("basalt",
+                          "FileExpertSource: deduplicated %lld identical looped expert layers "
+                          "(%lld -> %lld unique layers, %.2f GiB saved, verified in %.0f ms: %s)",
+                          (long long) dedup_layers, (long long) n_layers_, (long long) (n_layers_ - dedup_layers),
+                          (double) saved_bytes / 1073741824.0, ms, mapping.c_str());
+    }
+    return dedup_layers;
 }
 
 void FileExpertSource::close() {
@@ -438,6 +602,8 @@ void FileExpertSource::close() {
     file_off_ = 0;
     layer_offsets_.clear();
     layer_blob_bytes_.clear();
+    canon_layer_.clear();
+    has_layer_aliases_ = false;
     expert_bytes_.clear();
     expert_off_.clear();
     reads_.store(0, std::memory_order_relaxed);
@@ -453,6 +619,7 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    layer = canon_layer(layer);
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) blob_bytes_at(layer, expert));
@@ -501,8 +668,9 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     std::vector<Range> ranges;
     ranges.reserve((size_t) n);
     for (int64_t i = 0; i < n; ++i) {
-        const int64_t l = pairs[i].first, e = pairs[i].second;
-        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        const int64_t raw_l = pairs[i].first, e = pairs[i].second;
+        if (raw_l < 0 || e < 0 || raw_l >= n_layers_ || e >= n_expert_) continue;
+        const int64_t l = canon_layer(raw_l);
         // an expert held in RAM is not read from the file
         if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
             continue;
@@ -529,6 +697,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
 uint64_t FileExpertSource::expert_bytes() const {
     uint64_t total = 0;
     for (int64_t l = 0; l < n_layers_; ++l) {
+        if (canon_layer(l) != l) continue;
         if (expert_bytes_.empty()) total += layer_blob_bytes_[(size_t) l] * (uint64_t) n_expert_;
         else
             for (int64_t e = 0; e < n_expert_; ++e) total += expert_bytes_[(size_t) l * (size_t) n_expert_ + (size_t) e];
@@ -539,6 +708,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     if (complement_ready_) {
@@ -559,6 +729,8 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    layer = canon_layer(layer);
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || !file_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -572,6 +744,7 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    layer = canon_layer(layer);
     const size_t i = (size_t) layer;
     if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
     const uint64_t blob_bytes = blob_bytes_at(layer, expert);
@@ -609,6 +782,7 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     const uint8_t* result = nullptr;
@@ -636,6 +810,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (complement_offsets_[index] != kNoComplement)
         return host_at(complement_offsets_[index], blob_bytes_at(layer, expert));
@@ -675,6 +850,7 @@ struct FileExpertSource::AdviseWorker {
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    const int64_t cl = canon_layer(layer);
     std::lock_guard<std::mutex> wg(advise_mu_);
     if (base_ == nullptr) return;
     if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));
@@ -682,13 +858,14 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
     {
         std::lock_guard<std::mutex> g(w.mu);
         if (w.q.size() + (size_t) n > AdviseWorker::kMaxQueued) return;
-        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
+        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) cl, ids[i]);
     }
     w.cv.notify_one();
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) return false;
     const uint64_t bytes = blob_bytes_at(layer, expert);
@@ -705,6 +882,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pinned(layer, expert)) return nullptr;
+    layer = canon_layer(layer);
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
     if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
