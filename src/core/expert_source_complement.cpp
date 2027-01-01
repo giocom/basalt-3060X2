@@ -130,10 +130,12 @@ bool FileExpertSource::plan_cache_complement(
         }
     }
     const std::vector<uint64_t>* plan_expert_strides = expert_strides.empty() ? nullptr : &expert_strides;
+    const std::vector<int32_t>* plan_layer_alias = has_layer_aliases_ ? &canon_layer_ : nullptr;
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_strides, primary_gpu_pairs,
-                                            additional_gpu_pairs, offsets, bytes, err, plan_expert_strides)) return false;
+                                            additional_gpu_pairs, offsets, bytes, err, plan_expert_strides,
+                                            plan_layer_alias)) return false;
     const bool what_fits = budget_bytes == kResidentWhatFits;   // the soft mode's second try
     basalt::platform::HostMemory budget_hm;
     bool have_budget_hm = false;
@@ -147,14 +149,19 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t spare_bytes = 0;
     uint64_t max_spare_blob = 0;
     if (spares_want_ > 0 && n_layers_ > 0) {
-        for (const uint64_t b : layer_blob_bytes_) {
+        int64_t active_layers = 0;
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            if (canon_layer(l) != l) continue;
+            const uint64_t b = layer_blob_bytes_[(size_t) l];
             if (b == 0) continue;
+            ++active_layers;
             auto it = std::find_if(spare_sizes.begin(), spare_sizes.end(), [&](const auto& x) { return x.first == b; });
             if (it == spare_sizes.end()) spare_sizes.emplace_back(b, 1);
             else ++it->second;
         }
+        const int64_t denom = std::max<int64_t>(1, active_layers);
         for (auto& [b, n] : spare_sizes) {
-            n = std::max<int64_t>(8, (spares_want_ * n + n_layers_ - 1) / n_layers_);
+            n = std::max<int64_t>(8, (spares_want_ * n + denom - 1) / denom);
             const uint64_t sb = stride(b);
             spare_bytes += (uint64_t) n * sb;
             max_spare_blob = std::max(max_spare_blob, sb);
@@ -183,9 +190,10 @@ bool FileExpertSource::plan_cache_complement(
                     uint64_t min_eligible = std::numeric_limits<uint64_t>::max();
                     for (const auto& pr : *rank) {
                         if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
-                        const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                        const int64_t cl = canon_layer(pr.first);
+                        const size_t i = (size_t) cl * (size_t) n_expert_ + (size_t) pr.second;
                         if (offsets[i] == kNoComplement) continue;
-                        min_eligible = std::min(min_eligible, size_at(pr.first, pr.second));
+                        min_eligible = std::min(min_eligible, size_at(cl, pr.second));
                     }
                     if (min_eligible == std::numeric_limits<uint64_t>::max()) min_eligible = 0;
                     const uint64_t bounded = pinned_arena_vmm_bound(room, vmm_limit, vmm::host_granularity(),
@@ -291,9 +299,10 @@ bool FileExpertSource::plan_cache_complement(
         if (rank != nullptr)
             for (const auto& pr : *rank) {
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
-                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                const int64_t cl = canon_layer(pr.first);
+                const size_t i = (size_t) cl * (size_t) n_expert_ + (size_t) pr.second;
                 if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
-                const uint64_t b = size_at(pr.first, pr.second);
+                const uint64_t b = size_at(cl, pr.second);
                 if (b > pack_bytes - at) continue;
                 ranked[i] = at;
                 at += b;
@@ -408,7 +417,8 @@ bool FileExpertSource::plan_cache_complement(
                 else if (backed_suffix >= 0) ++backed_suffix;
             }
             if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_strides, core,
-                                                    additional_gpu_pairs, offsets, bytes, err, plan_expert_strides)) return false;
+                                                    additional_gpu_pairs, offsets, bytes, err, plan_expert_strides,
+                                                    plan_layer_alias)) return false;
         }
     }
 

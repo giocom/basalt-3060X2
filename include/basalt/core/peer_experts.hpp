@@ -139,11 +139,21 @@ public:
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
+    int64_t canon_layer(int64_t layer) const {
+        return (!canon_layer_.empty() && layer >= 0 && (size_t) layer < canon_layer_.size())
+                   ? (int64_t) canon_layer_[(size_t) layer]
+                   : layer;
+    }
+
     /// Whether the peer holds (layer, expert) right now.
-    bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
+    bool has(int64_t layer, int64_t expert) const {
+        layer = canon_layer(layer);
+        return res_[(size_t) (layer * n_expert_ + expert)] >= 0;
+    }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
     const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
+        layer = canon_layer(layer);
         const int32_t sl = res_[(size_t) (layer * n_expert_ + expert)];
         return sl >= 0 ? cache_.device_slot(sl) : nullptr;
     }
@@ -215,7 +225,10 @@ public:
     bool exclusive() const { return fsrc_ != nullptr; }
     /// Keeps (layer, expert) in its slot (adapt does not evict it) until `reassign` takes the slot: its bytes are
     /// being copied out.
-    void hold(int64_t layer, int64_t expert) { hold_[(size_t) (layer * n_expert_ + expert)] = 1; }
+    void hold(int64_t layer, int64_t expert) {
+        layer = canon_layer(layer);
+        hold_[(size_t) (layer * n_expert_ + expert)] = 1;
+    }
     /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on device 0 (queued on `stream`).
     bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err);
     /// PEER_PROMOTE: `in` of `layer` moved to the primary, which gave up `out` of `lout` (`blob`: its bytes in host
@@ -259,6 +272,7 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    std::vector<int32_t> canon_layer_;                ///< optional looped-layer canonical map (empty = identity)
     size_t loaned_ = 0;
     RefillSkips refill_skips_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land

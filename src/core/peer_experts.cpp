@@ -118,6 +118,7 @@ void PeerExperts::close() {
     stq_d_types_.clear();
     stq_layer_.clear();
     has_stq_layers_ = false;
+    canon_layer_.clear();
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
@@ -159,6 +160,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
     for (const auto& pr : ranked) {
+        if (canon_layer(pr.first) != pr.first) continue;
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
         const uint64_t b256 = slot_bytes(pr.first);
         if (used + b256 > budget) break;
@@ -190,6 +192,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     n_embd_ = n_embd;
     n_ff_ = n_ff;
     src_ = &src;
+    if (src.has_layer_aliases()) canon_layer_ = src.layer_aliases();
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
@@ -478,6 +481,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     std::vector<Swap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
     for (int64_t l = 0; l < n_layers_; ++l) {
+        if (canon_layer(l) != l) continue;
         cand.clear();
         vict.clear();
         const float* u = usage + l * n_expert_;
@@ -564,6 +568,8 @@ PeerExperts::SlotStats PeerExperts::slot_stats() const {
 }
 
 bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
+    layer = canon_layer(layer);
+    lout = canon_layer(lout);
     const size_t i_in = (size_t) (layer * n_expert_ + in), i_out = (size_t) (lout * n_expert_ + out);
     const int32_t slot = res_[i_in];
     hold_[i_in] = 0;

@@ -18,6 +18,7 @@ struct DecMoe {
     int32_t* res0 = nullptr;                 ///< CUDA0: [n_layers * n_expert] CUDA0 slot or -1 (host_res mirrored)
     int32_t* res1 = nullptr;                 ///< CUDA0: the same for the peer's slots
     std::vector<int32_t> shadow0, shadow1;   ///< what res0 / res1 hold
+    std::vector<int32_t> eff0, eff1;         ///< mirrored residency scratch when hits_.layer_alias != nullptr
     CpuWarm* warm = nullptr;                 ///< the CPU tier's warm-up (null: off)
     basalt::kernels::DmPlan* plan = nullptr;
     unsigned int* ctr = nullptr;

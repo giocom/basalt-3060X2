@@ -66,6 +66,7 @@ int Engine::init_verify() {
     vh.blob = thits.blob;
     vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
     vh.n_slots = xcache.slots();
+    vh.layer_alias = (srcp != nullptr && srcp->has_layer_aliases()) ? srcp->layer_aliases().data() : nullptr;
     if (!fixed_experts(vh, 0)) return 1;
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
@@ -122,6 +123,7 @@ int Engine::init_verify() {
                 basalt::core::VerifyHits vs;
                 vs.d_res = gs.d_res;
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
+                vs.layer_alias = vh.layer_alias;
                 vs.cache_base = gs.cache.device_slot(0);
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
@@ -160,6 +162,7 @@ int Engine::init_verify() {
             basalt::core::VerifyHits vs;
             vs.d_res = gs.d_res;
             vs.h_res = host_res.empty() ? nullptr : host_res.data();
+            vs.layer_alias = vh.layer_alias;
             vs.cache_base = gs.cache.device_slot(0);
             vs.blob = thits.blob;
             vs.slot_off = gs.cache.slot_offsets();
@@ -190,6 +193,7 @@ int Engine::init_verify() {
         basalt::core::VerifyHits vh1;
         vh1.d_res = tp.d_res;
         vh1.h_res = tp.host_res.empty() ? nullptr : tp.host_res.data();
+        vh1.layer_alias = vh.layer_alias;
         vh1.cache_base = tp.cache.device_slot(0);
         vh1.blob = thits.blob;
         vh1.slot_off = tp.cache.slot_offsets();

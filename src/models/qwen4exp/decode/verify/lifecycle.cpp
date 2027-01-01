@@ -597,6 +597,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         {
             bool all_ok = true;
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {
+                if (hits.layer_alias != nullptr && hits.layer_alias[l] != l) continue;
                 for (int64_t e = 0; e < g.n_expert; ++e) {
                     if (hits.h_res[l * g.n_expert + e] < 0) {
                         all_ok = false;

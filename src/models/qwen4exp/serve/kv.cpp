@@ -411,6 +411,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         // Below the victim quota's floor, only the slot's own expert may refill it: a backed
         // substitute would spend the reserve, and the reserved (unbacked) occupants cannot regrow.
         if (slot < src.quota_floor_slots()) return kRefillKeep;
+        if (srcp != nullptr && srcp->canon_layer(layer) != layer) return kRefillDrop;
         int64_t pick = kRefillDrop;
         float best = -1.0f;
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {

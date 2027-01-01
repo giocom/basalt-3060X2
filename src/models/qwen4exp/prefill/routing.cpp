@@ -55,7 +55,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
+    if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, m.canon_layer(l + 1), g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
@@ -118,7 +118,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
             if (c == 0) continue;
-            const bool on_main = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+            const bool on_main = m.cache && m.res_slot(l, e) >= 0;
             if (on_main) {
                 ++n_main_exp;
                 main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
