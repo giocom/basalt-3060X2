@@ -97,6 +97,13 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
                    : t == GGML_TYPE_Q4_K ? 0.0002f : t == GGML_TYPE_Q8_0 ? 0.0002f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
+    if (t == GGML_TYPE_NVFP4) {
+        // UE4M3 scales (4 bytes at block start, avoid 0x7F/0xFF and huge exponents; range ~0.015..0.5)
+        std::uniform_int_distribution<int> ue(16, 48);
+        for (size_t b = 0; b < nb; ++b)
+            for (int k = 0; k < 4; ++k) m[b * bs + k] = (uint8_t) ue(rng);
+        return;
+    }
     for (size_t b = 0; b < nb; ++b) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
         std::memcpy(m + b * bs, &h, 2);
@@ -649,6 +656,7 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "A3B Q8_0 / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, "A3B IQ4_XS / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "A3B IQ3_XXS / IQ4_NL", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4", GGML_TYPE_COUNT, 2560, 640, 10, 512, true},
         };
         // Refusal checks: Q4_K down at n_ff 640, cross-paired shapes, mixed gu/up at 2048 x 512, Q6_K, and v2-off gating
         auto refuse = [](bool cond, const char* msg) {
@@ -706,7 +714,7 @@ int main(int argc, char** argv) {
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12]}) {
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12], pairs[15]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

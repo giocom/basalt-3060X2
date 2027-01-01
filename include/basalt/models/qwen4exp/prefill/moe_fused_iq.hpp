@@ -27,6 +27,7 @@ struct NativeGeom {
     int up_type = -1;                 ///< the up rows' type and row bytes (-1: the gate's)
     size_t up_row = 0;
     int n_embd = 2560, n_ff = 640;    ///< layer hidden and expert intermediate widths
+    size_t tail_off = 0;              ///< NVFP4 scale tail offset inside blob (0: no tail)
 };
 
 /// enabled() (int8 MMA), and the kernels cover this gate/up and down pair at `n_embd` x `n_ff` on this device

@@ -44,6 +44,27 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
     if (lane == 0) *(float4*) (out + 64) = make_float4(d0, d1, d0 * (float) s0, d1 * (float) s1);
 }
 
+// NVFP4 UE4M3 sub-block scale LUT (halved against doubled kvalues_fp4; 0 and 0x7F -> 0, bit 7 ignored),
+// bit-identical to ggml_cuda_mmq_nvfp4_scale with zero branches.
+__device__ __constant__ float k_nvfp4_scale[128] = {
+    0.0f, 0.0009765625f, 0.001953125f, 0.0029296875f, 0.00390625f, 0.0048828125f, 0.005859375f, 0.0068359375f,
+    0.0078125f, 0.0087890625f, 0.009765625f, 0.0107421875f, 0.01171875f, 0.0126953125f, 0.013671875f, 0.0146484375f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 0.0f
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
@@ -227,6 +248,16 @@ __device__ __forceinline__ uint32_t lds32_2a(const uint8_t* sm, uint32_t off) {
 __device__ __forceinline__ uint32_t lds16(const uint8_t* sm, uint32_t off) { return *(const uint16_t*) (sm + off); }
 // four codebook bytes with sign bits `nib` (bit k: byte k negative); the codebooks' bytes are 1..62, so the
 // per-byte negation (b ^ 0xFF) + 1 never carries into the next byte
+__device__ __forceinline__ float nvfp4_scale(uint32_t x) { return k_nvfp4_scale[x & 0x7Fu]; }
+// 4 nibbles selected from 4 packed bytes (low nibbles when hi_nib == 0, high nibbles when hi_nib != 0)
+__device__ __forceinline__ uint32_t table4_half(uint32_t w, uint32_t hi_nib, const uint32_t (&t)[4]) {
+    const uint32_t s = hi_nib ? (w >> 4) : w;
+    const uint32_t p = (s & 0x000F000Fu) | ((s >> 4) & 0x00F000F0u);
+    const uint32_t n4 = (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+    const uint32_t l = __byte_perm(t[0], t[1], n4), h = __byte_perm(t[2], t[3], n4);
+    return __byte_perm(l, h, 0x3210u | ((n4 & 0x8888u) >> 1));
+}
+
 __device__ __forceinline__ uint32_t signed4(uint32_t gw, uint32_t nib) {
     const uint32_t s01 = (nib * 0x00204081u) & 0x01010101u;
     return (gw ^ (s01 * 0xFFu)) + s01;
@@ -315,6 +346,17 @@ __device__ __forceinline__ void v2_dec(const uint8_t* sm, uint32_t ro, uint32_t 
         lo = lds32_2a(sm, bo + 2 + 4 * t);
         hi = lds32_2a(sm, bo + 18 + 4 * t);
         dw0 = dw1 = half_at(lds16(sm, bo));
+    } else if constexpr (WT == T_NVFP4) {
+        // 2 consecutive block_nvfp4 (72 B = 128 values): jj = ib & 3 selects one 32-value pair of 16-value sub-blocks.
+        const uint32_t jj = (uint32_t) ib & 3u;
+        const uint32_t bo = ro + 36u * (jj >> 1);
+        const uint32_t hb = jj & 1u;
+        dw0 = nvfp4_scale(sm[bo + 2u * hb]);
+        dw1 = nvfp4_scale(sm[bo + 2u * hb + 1u]);
+        const uint32_t qoff = bo + 4u + 16u * hb + 4u * (t & 1u);
+        const uint32_t hi_nib = t & 2u;
+        lo = table4_half(lds32_2a(sm, qoff), hi_nib, kv);
+        hi = table4_half(lds32_2a(sm, qoff + 8u), hi_nib, kv);
     } else if constexpr (WT == T_IQ4_NL) {
         const uint32_t bo = ro + 18 * ib;
         table16(lds32_2a(sm, bo + 2 + 4 * t), kv, lo, hi);

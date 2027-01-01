@@ -535,7 +535,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     // Only the FP16 fallback dequantizes whole expert matrices.
-    if (m.tp_sync == nullptr || mmq_plan().fallback) {
+    if (mmq_plan().fallback) {
         for (int i = 0; i < DQ; ++i) {
             m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
             m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
@@ -650,7 +650,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    if (!tp || mmq_plan().fallback)
+    if (mmq_plan().fallback)
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();

@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/cuda_cc.hpp"
@@ -10,6 +11,25 @@
 #include "basalt/kernels/bf16_bits.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+namespace {
+
+// Before serve/prompt.cpp resolves o.prefill_chunk from its initial o.prefill_auto_max sentinel,
+// bound the startup auto-chunk estimate by what CUDA0's expert cache can actually lend at kMaxLendPct.
+int64_t startup_read_cap(const Context& context, int64_t kMaxAutoChunk) {
+    const auto& o = *context.o;
+    int64_t cap = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
+    if (o.prefill_auto && context.d_res != nullptr && *context.d_res != nullptr &&
+        context.xcache != nullptr && context.xcache->slots() > 0 && context.auto_ceiling != nullptr) {
+        int64_t c = std::min<int64_t>(*context.auto_ceiling, kMaxAutoChunk);
+        const int64_t k = serve_loans::plan_lend(c, *context.xcache, *context.g, *context.ss,
+                                                 true, c, (int) kMaxLendPct);
+        cap = k > 0 ? c : 1024;
+    }
+    return cap;
+}
+
+}  // namespace
 
 int split_plan(Context& context) {
     auto& o = *context.o;
@@ -76,7 +96,7 @@ int split_plan(Context& context) {
         context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
         uint64_t widest = pool_sh + nat_sh;
         for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
-        const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
+        const int64_t chunk = startup_read_cap(context, kMaxAutoChunk);
         const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
             ok = basalt::core::host_plan((size_t) widest) && basalt::core::host_plan(256u << 20);
@@ -168,13 +188,13 @@ int prompt_split(Context& context) {
     int64_t split_peer_rows = 0;   // the longest routed-only chunk the tier card computes its experts' rows of
     // a part [a0, b0) of a prompt ending at `prompt_end`: the split's chunk and head chunk, or chunk 0 and why it is read on
     // the main card
-    auto split_part = [&](int64_t a0, int64_t b0, int64_t prompt_end) -> engine_local::SplitPart {
+    auto split_part_cap = [&](int64_t a0, int64_t b0, int64_t prompt_end, int64_t cap) -> engine_local::SplitPart {
         engine_local::SplitPart sp0;
         const int64_t n_tok = b0 - a0;
         // two chunks or more, the draft layer's window within the last two the main card hands on (their final rows
         // come back for it in the hand-off buffers)
         const auto head_policy = o.prefill_auto_fit ? serve_loans::PromptHead::LongOnly : serve_loans::PromptHead::None;
-        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), head_policy);
+        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, cap, head_policy);
         if (n_tok <= std::max(chunk, head)) return sp0;   // one chunk: read on the main card
         // the stages read chunks of at most what their lent slots hold
         const auto [schunk, shead] = split_chunk_cap > 0 && split_chunk_cap < chunk
@@ -215,6 +235,10 @@ int prompt_split(Context& context) {
         sp0.head = shead;
         return sp0;
     };
+    auto split_part = [&](int64_t a0, int64_t b0, int64_t prompt_end) -> engine_local::SplitPart {
+        return split_part_cap(a0, b0, prompt_end, read_cap());
+    };
+    const int64_t init_cap = startup_read_cap(context, kMaxAutoChunk);
     // a split's stages for the log: "layers 36-47 on CUDA1", "layers 12-23 on CUDA3, 24-35 on CUDA2, 36-47 on CUDA1"
     auto split_layers_text = [&](int stages, const std::vector<int>& cuts) {
         std::string t = "layers ";
@@ -233,7 +257,7 @@ int prompt_split(Context& context) {
     if (split_want && peer.valid() && !pstages.empty() && peers.peer_placement().stage_first.size() == pstages.size() + 1) {
         bool ok = true;
         const int64_t longest = std::min<int64_t>(o.max_context, kSplitRefCells) - 1;
-        if (split_part(0, longest, longest).chunk <= 0) {
+        if (split_part_cap(0, longest, longest, init_cap).chunk <= 0) {
             basalt::core::log_prompt_split_off("basalt generate", "a " + std::to_string((long long) o.max_context) +
                                                                       "-token context is too short for it");
         } else {
@@ -298,7 +322,7 @@ int prompt_split(Context& context) {
                 // its pinned RAM (the weights' images, the two hand-off buffers of each card that hands chunks on, the
                 // staging rings) takes the RAM held for it before the RAM copy and leaves the reserve free: without the
                 // room the split is off
-                const int64_t hand_rows = basalt::prefill::split_hand_rows(read_cap(), finite_draft_rows);
+                const int64_t hand_rows = basalt::prefill::split_hand_rows(init_cap, finite_draft_rows);
                 const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) +
                                       2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);

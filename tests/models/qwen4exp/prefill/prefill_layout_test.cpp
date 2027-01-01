@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
                     }
                     prev_need = need;
                     for (bool tp : {false, true}) for (bool src : {true, false}) {
-                        if (mode == "fused" && !src) continue;   // the fused buffers are a streamed pack's
+                        if ((mode == "fused" || basalt::prefill::detail::fused_ring()) && !src) continue;   // the fused buffers are a streamed pack's
                         uint64_t used = 0, cap = 0;
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, tp);
                         ++cases;
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (mode == "nvfp4") {
+        if (mode == "nvfp4" && basalt::prefill::detail::fp4_every_layer()) {
             Prefill::set_ring_depth(384);
             Prefill::set_stream_all_min(1024);
             const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);

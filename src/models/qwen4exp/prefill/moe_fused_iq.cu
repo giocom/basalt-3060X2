@@ -61,6 +61,7 @@
 #include "moe_fused_iq_dev.cuh"
 #include "moe_fused_iq_native.cuh"
 #include "moe_fused_iq_v2.cuh"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::prefill::fused {
 namespace {
@@ -155,8 +156,9 @@ int v2_occ() {
         int occ = 1 << 20;
         if (setup_v2<T_IQ2_XXS, true>(occ) && setup_v2<T_IQ2_XS, true>(occ) && setup_v2<T_IQ2_S, true>(occ) &&
             setup_v2<T_IQ3_XXS, true>(occ) && setup_v2<T_IQ3_S, true>(occ) && setup_v2<T_IQ4_XS, true>(occ) &&
-            setup_v2<T_Q4_K, true>(occ) && setup_v2<T_Q8_0, true>(occ) && setup_v2<T_Q2_0, false>(occ) &&
-            setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_Q4_K, false>(occ) && setup_v2<T_Q8_0, false>(occ)) {
+            setup_v2<T_Q4_K, true>(occ) && setup_v2<T_Q8_0, true>(occ) && setup_v2<T_NVFP4, true>(occ) &&
+            setup_v2<T_Q2_0, false>(occ) && setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_Q4_K, false>(occ) &&
+            setup_v2<T_Q8_0, false>(occ) && setup_v2<T_NVFP4, false>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -173,12 +175,20 @@ int* v2_counters(const void* scratch, int64_t n, int n_expert) {
     return (int*) ((uint8_t*) const_cast<void*>(scratch) + at);
 }
 
+bool fused_nvfp4_on() {
+#if BASALT_CUDA_CC >= 100
+    return false;
+#else
+    static const bool on = basalt::core::exp_flag("fused_nvfp4", 1) != 0;
+    return on;
+#endif
+}
 bool v1_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
 }
 bool v1_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
-bool gu_covered(int t) { return v1_gu_covered(t) || t == T_Q4_K || t == T_Q8_0; }
-bool d_covered(int t) { return v1_d_covered(t) || t == T_Q4_K || t == T_Q8_0; }
+bool gu_covered(int t) { return v1_gu_covered(t) || t == T_Q4_K || t == T_Q8_0 || (t == T_NVFP4 && fused_nvfp4_on()); }
+bool d_covered(int t) { return v1_d_covered(t) || t == T_Q4_K || t == T_Q8_0 || (t == T_NVFP4 && fused_nvfp4_on()); }
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -206,9 +216,11 @@ void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables&
 }
 bool v2_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS ||
-           t == T_Q4_K || t == T_Q8_0;
+           t == T_Q4_K || t == T_Q8_0 || (t == T_NVFP4 && fused_nvfp4_on());
 }
-bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q4_K || t == T_Q8_0; }
+bool v2_d_covered(int t) {
+    return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q4_K || t == T_Q8_0 || (t == T_NVFP4 && fused_nvfp4_on());
+}
 bool shape_supported(int n_embd, int n_ff) {
     return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
 }
@@ -306,6 +318,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
             case T_IQ4_XS: launch_v2<T_IQ4_XS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_Q4_K: launch_v2<T_Q4_K, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             case T_Q8_0: launch_v2<T_Q8_0, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
+            case T_NVFP4: launch_v2<T_NVFP4, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
             default: launch_v2<T_IQ3_XXS, true>(gr, b, g, tb, xa, src, ha, nullptr, ctr, s); break;
         }
     } else if (mix) {
@@ -329,6 +342,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
             case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             case T_Q4_K: launch_v2<T_Q4_K, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             case T_Q8_0: launch_v2<T_Q8_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_NVFP4: launch_v2<T_NVFP4, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
         }
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);

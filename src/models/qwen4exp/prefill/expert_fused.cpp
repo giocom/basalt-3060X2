@@ -22,7 +22,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
     // launches over the experts in id order, each at most kMaxBatch experts of which at most a
     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
     // the routing did not pick has no tiles; its ring slot is given back with its batch.
-    const size_t per = (size_t) std::max(1, m.ring / 3);
+    const size_t per = std::min<size_t>((size_t) std::max(1, m.ring / 3), 32);
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
     for (int32_t e = 0; e < m.g->n_expert;) {
@@ -58,17 +58,17 @@ bool Prefill::Run::Chunk::Experts::fused() {
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
             const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type,
-                                       f.up_row, (int) f.n_embd, (int) f.n_ff};
+                                       f.up_row, (int) f.n_embd, (int) f.n_ff,
+                                       f.tail != 0 ? f.bytes - f.tail : 0};
             fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                   m.Dm, m.cs);
         } else {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
         }
-        for (size_t kk = k0; kk < k; ++kk) {
-            if (!chunk.record_used((int) (kk % (size_t) m.ring), m.cs)) return false;
-            m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
-        }
         if (k > k0) {
+            const int rel = (int) ((k - 1) % (size_t) m.ring);
+            if (!chunk.record_used(rel, m.cs)) return false;
+            for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
         }

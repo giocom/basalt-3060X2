@@ -40,14 +40,15 @@ template <int WT, bool GU> struct V2 {
     // max raw bytes per row transferred in one unit
     static constexpr int RB = SPLIT_SB ? (HDR_BYTES + 64)
                             : HALF_CHUNK ? 68
+                            : WT == T_NVFP4 ? 72
                             : (GU ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18);
-    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK) ? 1 : (GU ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
+    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK || WT == T_NVFP4) ? 1 : (GU ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
     // the raw copies' granularity: 16 bytes, or 4 where a unit and its offset within 16 would not fit a slot
     static constexpr int CG = RB + 14 <= 112 ? 16 : 4;
     // bytes per row of a raw buffer: >= RB + CG - 2 (the blobs are 2-byte aligned), a multiple of 16
-    static constexpr int SLOT = WT == T_Q4_K ? 96 : (RB + CG - 2 <= 80 ? 80 : 112);
+    static constexpr int SLOT = (WT == T_Q4_K || WT == T_NVFP4) ? 96 : (RB + CG - 2 <= 80 ? 80 : 112);
     static constexpr int NP = SLOT / CG;
-    static constexpr bool P16 = GU && per16(WT);            // a scale per 16 values: two m16n8k16 per sub-block
+    static constexpr bool P16 = (GU && per16(WT)) || (WT == T_NVFP4);   // a scale per 16 values: two m16n8k16 per sub-block
     static constexpr int ACT_BYTES = V2_NR * V2_CSTR + (HAS_MIN ? 8 : 4) * V2_NR * 4;
     static constexpr int ACT_CP = HAS_MIN ? 16 : 12;        // 8x cp16 codes + 4x cp4 d_x (+ 4x cp4 s_x for Q4_K)
     static constexpr int OFF_RAW = 2 * ACT_BYTES;
@@ -92,6 +93,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     if constexpr (WT == T_IQ4_NL || WT == T_IQ4_XS) {
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+    } else if constexpr (WT == T_NVFP4) {
+        constexpr int8_t kfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+#pragma unroll
+        for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kfp4[k] << (8 * (k & 3));
     }
     const int k_dim = GU ? geo.n_embd : geo.n_ff;
     const int nc = k_dim / 128;
@@ -222,10 +227,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 for (int hh = 0; hh < 2; ++hh) {
                     uint32_t lo, hi;
                     float d0, d1;
-                    const int ib = (GU || C::SPLIT_SB) ? 4 * (c & 1) + j : j;
+                    const int ib = (C::CPR == 2 || C::SPLIT_SB) ? 4 * (c & 1) + j : j;
                     const uint32_t qro = C::SPLIT_SB && ((c & 1) == 0) ? pr[i][hh] + C::HDR_BYTES : pr[i][hh];
                     v2_dec<WT>(smem, qro, C::SPLIT_SB ? hro[i][hh] : pr[i][hh], ib, t, sgrid, kv,
-                               (GU && !C::HAS_MIN && !C::HALF_CHUNK) ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
+                               (GU && !C::HAS_MIN && !C::HALF_CHUNK && WT != T_NVFP4) ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
                     a[i][hh] = lo;
                     a[i][2 + hh] = hi;
                     dw[i][hh] = d0;
@@ -359,7 +364,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                                 if constexpr (GU && !C::HAS_MIN) {
                                     if ((c & 1) == 0) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                                 }
-                            } else if constexpr (GU) {
+                            } else if constexpr (GU && WT != T_NVFP4) {
                                 dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                             }
                         }
@@ -374,6 +379,14 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         if constexpr (GU) {
             // SwiGLU of feature 128 fb + 16 warp + 8 i + g; H per routed row and 32 features (warps 2k and 2k + 1):
             // each warp's max and quantized sum over its 16, exchanged through the chunk stage the last chunk did not use
+            [[maybe_unused]] float s_gate = 1.0f, s_up = 1.0f;
+            if constexpr (WT == T_NVFP4) {
+                if (geo.tail_off != 0) {
+                    const float* ts = (const float*) (blob + geo.tail_off);
+                    s_gate = ts[0];
+                    s_up = ts[1];
+                }
+            }
             float* sam = (float*) (smem + (nc & 1) * C::ACT_BYTES);   // [warp][routed row]
             int* ssum = (int*) (sam + 8 * V2_NR);                     // [warp][routed row]
 #pragma unroll
@@ -383,7 +396,8 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     float am = 0.0f;
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
-                        const float gt = acc[i][n][cc], up = acc[i][n][2 + cc];
+                        const float gt = (WT == T_NVFP4) ? (acc[i][n][cc] * s_gate) : acc[i][n][cc];
+                        const float up = (WT == T_NVFP4) ? (acc[i][n][2 + cc] * s_up) : acc[i][n][2 + cc];
                         const float h = gt / (1.0f + __expf(-gt)) * up;
                         acc[i][n][cc] = h;
                         am = fmaxf(am, fabsf(h));
@@ -431,6 +445,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                     }
             }
         } else {
+            [[maybe_unused]] float s_down = 1.0f;
+            if constexpr (WT == T_NVFP4) {
+                if (geo.tail_off != 0) s_down = ((const float*) (blob + geo.tail_off))[2];
+            }
 #pragma unroll
             for (int i = 0; i < 2; ++i)
 #pragma unroll
@@ -440,7 +458,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                         const int r = 8 * n + 2 * (int) t + (q & 1);
                         if (r < nrows)
                             dm[(size_t) (row0 + r) * geo.n_embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g] =
-                                acc[i][n][q];
+                                (WT == T_NVFP4) ? (acc[i][n][q] * s_down) : acc[i][n][q];
                     }
         }
         __syncthreads();                                        // the item is done with every buffer; misc[1]
