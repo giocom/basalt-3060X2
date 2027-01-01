@@ -5,6 +5,8 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused_ada.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -81,9 +83,20 @@ struct Verifier::WindowRecorder {
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
     // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
-    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
-                        (basalt::models::qwen4exp::shape_is_flash() ||
-                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
+    const bool dec_hc_sm90 = kernels::hc_fused_supported() && !g.dense() &&
+                             (basalt::models::qwen4exp::shape_is_flash() ||
+                              basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
+    const bool dec_hc_ada = !dec_hc_sm90 && basalt::core::exp_flag("verify_hc_ada", 1) != 0 &&
+                            kernels::hc_fused_ada_supported() && !g.dense() &&
+                            basalt::models::qwen4exp::shape_is_flash() && T <= 8;
+    const bool dec_hc = dec_hc_sm90 || dec_hc_ada;
+    void run_hc_fused(const kernels::HcFusedArgs& h, cudaStream_t s) const {
+        if (dec_hc_ada) kernels::hc_fused_ada_read(h, s);
+        else kernels::hc_fused_read(h, s);
+    }
+    unsigned hc_pub_arrivals() const {
+        return dec_hc_ada ? kernels::hc_fused_ada_pub_arrivals() : kernels::hc_fused_pub_arrivals();
+    }
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;

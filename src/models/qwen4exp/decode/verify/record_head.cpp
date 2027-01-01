@@ -67,7 +67,7 @@ bool Verifier::WindowRecorder::head() {
                     head_q8 = true;
                 }
                 if (tap_read) { h.tap_bf16 = v_.df_taps_ + tap * N; h.tap_ld = v_.df_ld_; }
-                hc_fused_read(h, cs);
+                run_hc_fused(h, cs);
             } else if (!ple_open && !lz_open && hc_read_ada_supported(fa.data(), T)) {
                 hc_read_ada(fa.data(), T, cs);
             } else {

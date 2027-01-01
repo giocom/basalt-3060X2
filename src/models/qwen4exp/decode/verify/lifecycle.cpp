@@ -22,6 +22,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_read_ada.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused_ada.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -351,6 +352,7 @@ uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* h
 void Verifier::prepare_device() {
     basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     basalt::kernels::hc_fused_init();
+    basalt::kernels::hc_fused_ada_init();
     basalt::kernels::wait_abort_init();
     const int mid_ada = (int) basalt::core::exp_flag("mid_ada", 1);
     basalt::kernels::mid_chain_ada_enable(mid_ada == 1 || mid_ada == 2, mid_ada == 2);

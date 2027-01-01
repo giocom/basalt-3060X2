@@ -285,7 +285,7 @@ int Verifier::WindowRecorder::comb_columns(int64_t l) const {
 
 // a narrow window (comb_columns) without a control vector between the two
 bool Verifier::WindowRecorder::comb_next(int64_t l) const {
-    return T <= comb_columns(l + 1) && l + 1 < v_.le_ && !steered(l) && dec_hc && K <= 16;
+    return T <= comb_columns(l + 1) && l + 1 < v_.le_ && !steered(l) && dec_hc_sm90 && K <= 16;
 }
 
 void Verifier::WindowRecorder::flush_comb() {

@@ -71,7 +71,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
     // already applied it)
     bool pending = l > 0 && !steered(l - 1);
-    if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
+    if (comb_def && !(dec_hc_sm90 && pending && !(l == 1 && ple_on))) flush_comb();
     const bool had_pf = pf_open;
     if (pf_open) {
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);   // L-1.5 prefetch finished before PLE, GDN(L-1) mid_chain & hc read
@@ -254,7 +254,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.pf_bytes[3] = (size_t) head_pf_mb << 20;
                 }
             }
-            hc_fused_read(h, cs);
+            run_hc_fused(h, cs);
         } else {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
         }
@@ -366,7 +366,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 const LayerView nv(wt, l + 1);
                 hc_pf_next(h, nv.get("hc_attn_down.weight"), nv.get("hc_attn_up.weight"));
             }
-            hc_fused_read(h, cs);
+            run_hc_fused(h, cs);
         } else {
             gr_read_group(1, true, v_.inj_, v_.inj2_);
         }
@@ -418,7 +418,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                         hp.i8_down = (const int8_t*) nwd->i8;
                         hp.i8_up = (const int8_t*) nwu->i8;
                     }
-                    hc_fused_read(hp, pfs);
+                    run_hc_fused(hp, pfs);
                     bf16_gemv_fp32_mmvf_multi(v_.head_mixed_, N, (const uint16_t*) nwiq->data, v_.qidx_, IQ * ID, N,
                                               IQ * ID, n, pfs);
                     QsaDecQPost qp{};
@@ -551,7 +551,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;
-            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
+            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_pub_arrivals();
             ring_fork = false;
         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
             cudaEventRecord(v_.ev_ring_, cs);

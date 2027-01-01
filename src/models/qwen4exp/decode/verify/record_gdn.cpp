@@ -116,7 +116,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
         cudaEventRecord(v_.ev_join_, v_.sh_cs_);
     };
-    if (!pair_ok && !v_.batch_rec_ && !v_.prof_on_ && !read_q8 && !ple_open && !lz_open && n <= kMidChainMaxT &&
+    if (!pair_ok && !v_.batch_rec_ && !v_.prof_on_ && (!read_q8 || dec_hc_ada) && !ple_open && !lz_open && n <= kMidChainMaxT &&
         v_.mid_yq_ != nullptr && wqkv->native_data && wg->native_data && wout->native_data) {
         MidChainArgs ma;
         ma.T = n;
