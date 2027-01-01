@@ -48,6 +48,8 @@ services:
       - EXPERT_PROFILE=${EXPERT_PROFILE:-}
       - ROUTE_PRIOR=${ROUTE_PRIOR:-}
       - ROUTE_TAIL_SKIP=${ROUTE_TAIL_SKIP:-}
+      - DRAFT_VOCAB=${DRAFT_VOCAB:-}
+      - EXP_FLAGS=${EXP_FLAGS:-}
       - HANJA_FILTER=${HANJA_FILTER:-OFF}
       - HANJA_PENALTY=${HANJA_PENALTY:-5.0}
       - REFUSAL=${REFUSAL:-OFF}
@@ -247,6 +249,12 @@ services:
         mdl["thinking-loop-tokens"] = think_loop
         if cache_evict in ("lru", "value"):
             eng["conversation-cache-eviction"] = cache_evict
+        draft_vocab = env_clean("DRAFT_VOCAB", "")
+        if draft_vocab:
+            eng["draft-vocab"] = draft_vocab if draft_vocab.startswith("/") else "/opt/basalt/data/draft-vocab/" + draft_vocab
+        exp_flags = env_clean("EXP_FLAGS", "")
+        if exp_flags:
+            eng["exp"] = exp_flags
 
         with open("/tmp/basalt_config.json", "w") as f:
             json.dump(cfg, f, indent=2)
@@ -264,11 +272,13 @@ services:
         prof_str = eng.get("expert-profile", "auto")
         rprior_str = eng.get("route-prior", "off")
         rskip_str = eng.get("route-tail-skip", "off")
+        dvoc_str = eng.get("draft-vocab", "none")
+        exp_str = eng.get("exp", "none")
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={pool_str} "
             f"max-context={max_len} kv={kv_str} spec={spec_mode}(win={spec_win}) "
             f"vision={vis_str} ple-io={ple_str} drafter={drf_str} hanja={hanja_str} refusal={refusal_str} "
-            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} profile={prof_str} rprior={rprior_str} rskip={rskip_str} stq-prompt={stq_prompt_str}",
+            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict} profile={prof_str} rprior={rprior_str} rskip={rskip_str} draft-vocab={dvoc_str} exp={exp_str} stq-prompt={stq_prompt_str}",
             flush=True,
         )
         '
