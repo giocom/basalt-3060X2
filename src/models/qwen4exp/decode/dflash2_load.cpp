@@ -116,6 +116,8 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
         err = "dflash2: the drafter's shapes do not fit its section";
         return false;
     }
+    const int cap_blk = (int) basalt::core::exp_flag("df2_block", 0);
+    if (cap_blk >= 2 && cap_blk < c.block) c.block = cap_blk;
     return true;
 }
 

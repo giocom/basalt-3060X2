@@ -30,10 +30,18 @@ public:
     /// plus the row-id map and 2-bit screening copy when `vocab` is listed).
     static uint64_t plan_bytes(const FileRange& vocab, int64_t n_vocab, int top_k, int max_columns);
 
+    /// The device bytes a Q8_0 bit-plane (n_in = 2560) screened top-k head allocates for `vocab` and `max_columns`.
+    static uint64_t plan_bytes_q80p(const FileRange& vocab, int64_t n_vocab, int top_k, int max_columns);
+
     /// Initializes the map from `vocab` when non-empty (leaving the map off when empty); refuses a malformed list.
     /// When `i8_planes` and `i8_scales` are given, opportunistically builds a 2-bit screening copy of the listed rows.
     bool init(const FileRange& vocab, int64_t n_vocab, int top_k, const char* tag, std::string& err,
               const uint8_t* i8_planes = nullptr, const float* i8_scales = nullptr);
+
+    /// Initializes a Q8_0 bit-plane (n_in = 2560) 2-bit screening copy (over `vocab` + context rows when listed, or
+    /// over all `n_vocab` rows when `vocab` is empty).
+    bool init_q80p(const FileRange& vocab, int64_t n_vocab, int top_k, const char* tag, std::string& err,
+                   const uint8_t* q80p_weights);
 
     /// Releases device and host resources; drains any in-flight staging copy first.
     void reset();
@@ -54,6 +62,7 @@ private:
     void* screen_ = nullptr;
     const uint8_t* i8_planes_ = nullptr;
     const float* i8_scales_ = nullptr;
+    const uint8_t* q80p_weights_ = nullptr;
     int64_t n_base_ = 0, n_rows_ = 0;
     Dflash2CtxRows ctx_;
     std::mutex ctx_mu_;

@@ -7,6 +7,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/q80p.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/sm_count_cache.hpp"
@@ -91,12 +92,14 @@ __global__ void __launch_bounds__(128) head_topk_screen_pack_kernel(const uint8_
     px::pack_group<kHidden, true>(w, row, g, wq, sc);
 }
 
-// One block of 256 threads per column: quantize the column's BF16 row into 64 X81 blocks (4 threads per 32-value block).
-__global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bfloat16* x, Map map, px::X81* __restrict__ out) {
+// One block of (kH / 8) threads per column: quantize the column's BF16 row into (kH / 32) X81 blocks (4 threads per 32-value block).
+template <int kH>
+__global__ void __launch_bounds__(kH / 8) head_topk_quant_bf16_kernel(const __nv_bfloat16* x, Map map, px::X81* __restrict__ out) {
+    constexpr int kB = kH / 32;
     const int c = (int) blockIdx.x, tid = (int) threadIdx.x, b = tid >> 2, q4 = tid & 3;
     pdl_wait();
     pdl_launch_dependents();
-    const uint4 raw = *reinterpret_cast<const uint4*>(x + (int64_t) map.row(c) * kHidden + b * 32 + q4 * 8);
+    const uint4 raw = *reinterpret_cast<const uint4*>(x + (int64_t) map.row(c) * kH + b * 32 + q4 * 8);
     const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
     const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
     const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
@@ -121,7 +124,7 @@ __global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bf
                         ((uint32_t) (uint8_t) q[3] << 24);
     const uint32_t w1 = (uint32_t) (uint8_t) q[4] | ((uint32_t) (uint8_t) q[5] << 8) | ((uint32_t) (uint8_t) q[6] << 16) |
                         ((uint32_t) (uint8_t) q[7] << 24);
-    px::X81* dst = out + (size_t) c * kBpr + b;
+    px::X81* dst = out + (size_t) c * kB + b;
     uint32_t* qdst = reinterpret_cast<uint32_t*>(dst->qs);
     qdst[q4 * 2] = w0;
     qdst[q4 * 2 + 1] = w1;
@@ -130,14 +133,14 @@ __global__ void __launch_bounds__(256) head_topk_quant_bf16_kernel(const __nv_bf
 
 // Persistent 2-bit multi-column scoring on int8 tensor cores (m16n8k32.u8.s8): reads the 2-bit copy once for up to
 // 8 * kGroups columns and keeps each 32-row tile's best kTopPer candidates per column.
-template <int kGroups>
+template <int kH, int kGroups>
 __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4* __restrict__ wq,
                                                                      const uint32_t* __restrict__ sc, const px::X81* x,
                                                                      const int32_t* row_ids, int nc, int n_rows,
                                                                      int n_tiles, float2* __restrict__ cand) {
-    constexpr int kCols = 8 * kGroups, kNw4 = px::nw4(kHidden), NW = kNw4 / 4;
-    static_assert(kHidden % 256 == 0 && kBpr <= 128);
-    __shared__ __align__(16) float xs[kBpr][kCols], xdd[kBpr][kCols];
+    constexpr int kB = kH / 32, kCols = 8 * kGroups, kNw4 = px::nw4(kH), NW = kNw4 / 4;
+    static_assert(kH % 256 == 0 && kB <= 128);
+    __shared__ __align__(16) float xs[kB][kCols], xdd[kB][kCols];
     __shared__ float red[4][kCols][32];
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int tile = (int) blockIdx.x;
@@ -152,18 +155,18 @@ __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4
         }
     }
     pdl_wait();
-    for (int i = tid; i < nc * kBpr; i += 128) {
-        const int c = i / kBpr, b = i % kBpr;
-        const int* q = reinterpret_cast<const int*>(x[c * kBpr + b].qs);
+    for (int i = tid; i < nc * kB; i += 128) {
+        const int c = i / kB, b = i % kB;
+        const int* q = reinterpret_cast<const int*>(x[c * kB + b].qs);
         int sum = 0;
 #pragma unroll
         for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
-        const float d8 = __low2float(x[c * kBpr + b].ds);
+        const float d8 = __low2float(x[c * kB + b].ds);
         xdd[b][c] = d8;
         xs[b][c] = d8 * (float) sum;
     }
-    for (int i = tid + nc * kBpr; i < kCols * kBpr; i += 128) {
-        const int c = i / kBpr, b = i % kBpr;
+    for (int i = tid + nc * kB; i < kCols * kB; i += 128) {
+        const int c = i / kB, b = i % kB;
         xdd[b][c] = 0.0f;
         xs[b][c] = 0.0f;
     }
@@ -213,7 +216,7 @@ __global__ void __launch_bounds__(128) head_topk_screen_score_kernel(const uint4
                     const int col = cg * 8 + r;
                     int bw0 = 0, bw1 = 0;
                     if (col < nc) {
-                        const int* q = reinterpret_cast<const int*>(x[col * kBpr + g].qs);
+                        const int* q = reinterpret_cast<const int*>(x[col * kB + g].qs);
                         bw0 = q[t];
                         bw1 = q[4 + t];
                     }
@@ -435,15 +438,196 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
     }
 }
 
-size_t x81_bytes(int cols) { return (((size_t) cols * kBpr * sizeof(px::X81)) + 255u) & ~(size_t) 255u; }
+// One thread per 32-weight group: fit a Q8_0 bit-plane row (n_in = kHiddenQ80 = 2560) into the 2-bit copy.
+__global__ void __launch_bounds__(128) head_topk_screen_pack_q80p_kernel(const uint8_t* __restrict__ q80p_w,
+                                                                         const int32_t* __restrict__ row_ids,
+                                                                         int64_t row0, int64_t n,
+                                                                         uint4* __restrict__ wq,
+                                                                         uint16_t* __restrict__ sc) {
+    constexpr int kBQ = kHiddenQ80 / 32;
+    static_assert(kBQ == q80p::kBlocks);
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * kBQ) return;
+    const int64_t row = row0 + i / kBQ;
+    const int g = (int) (i % kBQ);
+    const int64_t wr = row_ids != nullptr ? (int64_t) row_ids[row] : row;
+    if (wr < 0) return;
+    int8_t q[32];
+    float d = 0.0f;
+    q80p::block_codes(q80p_w + (size_t) wr * q80p::kRowBytes, g, q, d);
+    float w[32];
+#pragma unroll
+    for (int l = 0; l < 32; ++l) w[l] = d * (float) q[l];
+    px::pack_group<kHiddenQ80, true>(w, row, g, wq, sc);
+}
+
+__device__ __forceinline__ float dot_q80p_f32(const uint8_t* __restrict__ row_ptr, const float* sx, int lane) {
+    // 80 blocks * 4 quarters = 320 quarters -> 10 quarters per lane (exact).
+    float acc = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 10; ++c) {
+        const int idx = lane + 32 * c;
+        const int kb = idx >> 2;
+        const int p = idx & 3;
+        const q80p::Quarter q = q80p::load_quarter<false>(row_ptr, kb, p);
+        int v0, v1;
+        q80p::codes(q.nib, q.top, q.low, p, v0, v1);
+        const float* xp = sx + kb * 32 + 8 * p;
+        float sub = 0.0f;
+        sub = fmaf((float) (int8_t) (v0 & 0xff), xp[0], sub);
+        sub = fmaf((float) (int8_t) ((v0 >> 8) & 0xff), xp[1], sub);
+        sub = fmaf((float) (int8_t) ((v0 >> 16) & 0xff), xp[2], sub);
+        sub = fmaf((float) (int8_t) ((v0 >> 24) & 0xff), xp[3], sub);
+        sub = fmaf((float) (int8_t) (v1 & 0xff), xp[4], sub);
+        sub = fmaf((float) (int8_t) ((v1 >> 8) & 0xff), xp[5], sub);
+        sub = fmaf((float) (int8_t) ((v1 >> 16) & 0xff), xp[6], sub);
+        sub = fmaf((float) (int8_t) ((v1 >> 24) & 0xff), xp[7], sub);
+        acc = fmaf(q.d, sub, acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+
+// One block of 512 threads per column: deterministic radix-select of up to kTopCand near-best candidates, then exact
+// Q8_0 bit-plane rescore against BF16 activations (n_in = kHiddenQ80 = 2560), writing the best kTop entries.
+__global__ void __launch_bounds__(512) head_topk_screen_exact_q80p_kernel(const __nv_bfloat16* x, Map map,
+                                                                          const uint8_t* __restrict__ q80p_w,
+                                                                          const int32_t* row_ids, int n_tiles,
+                                                                          const float2* __restrict__ cand_all,
+                                                                          float* __restrict__ out_all, int stride) {
+    __shared__ __align__(16) float sx[kHiddenQ80];
+    __shared__ ExactShared f;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, col = (int) blockIdx.x;
+    const float2* cand = cand_all + (size_t) col * n_tiles * kTopPer;
+    float* out = out_all + (int64_t) map.row(col) * stride;
+    const float ninf = __int_as_float(0xff800000);
+    pdl_wait();
+    if (tid == 0) f.cnt = 0;
+    for (int i = tid; i < kHiddenQ80 / 4; i += 512) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x + (int64_t) map.row(col) * kHiddenQ80 + i * 4);
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        sx[i * 4 + 0] = a.x; sx[i * 4 + 1] = a.y; sx[i * 4 + 2] = b.x; sx[i * 4 + 3] = b.y;
+    }
+    const int nc = n_tiles * kTopPer;
+    float m = ninf;
+    for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) f.wmax[warp] = m;
+    __syncthreads();
+    m = f.wmax[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) m = fmaxf(m, f.wmax[i]);
+    const float lo = m - kTopWide;
+    int total = 0;
+    if (m > ninf) {
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = __ldcg(&cand[i]);
+            if (c.x > ninf && c.x >= lo) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < kTopCand) f.list[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+        total = f.cnt;
+    }
+    if (total > kTopCand) {
+        if (tid == 0) { f.want = 0ull; f.need = kTopCand; }
+        unsigned long long mask = 0ull;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            if (tid < 256) f.hist[tid] = 0;
+            __syncthreads();
+            const unsigned long long want = f.want;
+            const int need = f.need;
+            for (int i = tid; i < nc; i += 512) {
+                const float2 c = __ldcg(&cand[i]);
+                if (!(c.x > ninf && c.x >= lo)) continue;
+                const unsigned long long key = px::cand_key(c);
+                if ((key & mask) == want) atomicAdd(&f.hist[(int) ((key >> shift) & 255u)], 1);
+            }
+            __syncthreads();
+            if (warp == 0) {
+                int b[8], sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; sum += b[j]; }
+                int incl = sum;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+                    if (lane >= o) incl += v;
+                }
+                const int excl = incl - sum;
+                if (excl < need && incl >= need) {
+                    int a = excl, j = 0;
+                    while (a + b[j] < need) a += b[j++];
+                    f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
+                    f.need = need - a;
+                }
+            }
+            mask |= 255ull << shift;
+            __syncthreads();
+        }
+        const unsigned long long kth = f.want;
+        if (tid == 0) f.cnt = 0;
+        __syncthreads();
+        for (int i = tid; i < nc; i += 512) {
+            const float2 c = __ldcg(&cand[i]);
+            if (c.x > ninf && c.x >= lo && px::cand_key(c) >= kth) {
+                const int p = atomicAdd(&f.cnt, 1);
+                if (p < kTopCand) f.list[p] = __float_as_int(c.y);
+            }
+        }
+        __syncthreads();
+    }
+    const int n = total < kTopCand ? total : kTopCand;
+    if (n > 0) {
+        auto head_row_of = [&](int c) {
+            const int pos = f.list[c];
+            return row_ids != nullptr ? max(row_ids[pos], 0) : pos;
+        };
+        for (int c = warp; c < n; c += 16) {
+            const int wr = head_row_of(c);
+            const float sc = dot_q80p_f32(q80p_w + (size_t) wr * q80p::kRowBytes, sx, lane);
+            if (lane == 0) { f.ex[c] = isfinite(sc) ? sc : ninf; f.id[c] = wr; }
+        }
+    }
+    __syncthreads();
+    if (tid < 2) out[tid] = 0.0f;
+    if (tid < n) {
+        const float v = f.ex[tid];
+        const int32_t rid = f.id[tid];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) rank += f.ex[j] > v || (f.ex[j] == v && f.id[j] < rid);
+        if (rank < kTop) {
+            reinterpret_cast<int32_t*>(out)[2 + 2 * rank] = rid;
+            out[3 + 2 * rank] = v;
+        }
+    }
+    for (int j = n + tid; j < kTop; j += 512) {
+        reinterpret_cast<int32_t*>(out)[2 + 2 * j] = -1;
+        out[3 + 2 * j] = ninf;
+    }
+}
+
+size_t x81_bytes_for(int cols, int hidden) {
+    return (((size_t) cols * (size_t) (hidden / 32) * sizeof(px::X81)) + 255u) & ~(size_t) 255u;
+}
 
 }  // namespace
 
-size_t screen_bytes(int64_t rows) { return px::bytes(rows, kHidden); }
+size_t screen_bytes_for(int64_t rows, int hidden) { return px::bytes(rows, hidden); }
+
+size_t screen_scratch_bytes_for(int64_t rows, int max_columns, int hidden) {
+    const int nc = std::min(std::max(max_columns, 1), kMaxChunkCols);
+    return x81_bytes_for(nc, hidden) + (size_t) nc * (size_t) px::tiles(rows) * kTopPer * sizeof(float2);
+}
+
+size_t screen_bytes(int64_t rows) { return screen_bytes_for(rows, kHidden); }
 
 size_t screen_scratch_bytes(int64_t rows, int max_columns) {
-    const int nc = std::min(std::max(max_columns, 1), kMaxChunkCols);
-    return x81_bytes(nc) + (size_t) nc * (size_t) px::tiles(rows) * kTopPer * sizeof(float2);
+    return screen_scratch_bytes_for(rows, max_columns, kHidden);
 }
 
 void screen_pack(const uint8_t* planes, const float* row_scales, const int32_t* row_ids, int64_t row0, int64_t n,
@@ -453,6 +637,15 @@ void screen_pack(const uint8_t* planes, const float* row_scales, const int32_t* 
     head_topk_screen_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
         planes, row_scales, row_ids, row0, n, static_cast<uint4*>(screen), px::scales(screen, n_cap, kHidden));
     check("screen_pack");
+}
+
+void screen_pack_q80p(const uint8_t* q80p_weights, const int32_t* row_ids, int64_t row0, int64_t n, void* screen,
+                      int64_t n_cap, void* stream) {
+    if (n <= 0 || row0 < 0 || row0 + n > n_cap) return;
+    const int64_t total = n * (kHiddenQ80 / 32);
+    head_topk_screen_pack_q80p_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
+        q80p_weights, row_ids, row0, n, static_cast<uint4*>(screen), px::scales(screen, n_cap, kHiddenQ80));
+    check("screen_pack_q80p");
 }
 
 void run_screened(const uint16_t* x, int columns, int block, int per, const void* screen, const uint8_t* planes,
@@ -469,21 +662,52 @@ void run_screened(const uint16_t* x, int columns, int block, int per, const void
         const int nc = std::min(kMaxChunkCols, columns - first);
         const Map map{first, block, per};
         auto* x81 = static_cast<px::X81*>(scratch);
-        auto* cand = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + x81_bytes(nc));
-        launch_pdl(head_topk_quant_bf16_kernel, dim3((unsigned) nc), dim3(256), 0, s, xbf, map, x81);
+        auto* cand = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + x81_bytes_for(nc, kHidden));
+        launch_pdl(head_topk_quant_bf16_kernel<kHidden>, dim3((unsigned) nc), dim3(kHidden / 8), 0, s, xbf, map, x81);
         if (nc <= 8)
-            launch_pdl(head_topk_screen_score_kernel<1>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc, (const px::X81*) x81,
-                       row_ids, nc, (int) rows, n_tiles, cand);
+            launch_pdl(head_topk_screen_score_kernel<kHidden, 1>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
         else if (nc <= 16)
-            launch_pdl(head_topk_screen_score_kernel<2>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc, (const px::X81*) x81,
-                       row_ids, nc, (int) rows, n_tiles, cand);
+            launch_pdl(head_topk_screen_score_kernel<kHidden, 2>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
         else
-            launch_pdl(head_topk_screen_score_kernel<4>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc, (const px::X81*) x81,
-                       row_ids, nc, (int) rows, n_tiles, cand);
+            launch_pdl(head_topk_screen_score_kernel<kHidden, 4>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
         launch_pdl(head_topk_screen_exact_kernel, dim3((unsigned) nc), dim3(512), 0, s, xbf, map, planes, row_scales,
                    row_ids, n_tiles, (const float2*) cand, out, stride);
     }
     check("run_screened");
+}
+
+void run_screened_q80p(const uint16_t* x, int columns, int block, int per, const void* screen,
+                       const uint8_t* q80p_weights, const int32_t* row_ids, int64_t rows, float* out, int stride,
+                       void* scratch, void* stream) {
+    if (columns <= 0 || rows <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int n_tiles = (int) px::tiles(rows);
+    const int grid = std::min(sm_count() * 4, n_tiles);
+    const uint4* wq = static_cast<const uint4*>(screen);
+    const uint32_t* sc = reinterpret_cast<const uint32_t*>(px::scales(const_cast<void*>(screen), rows, kHiddenQ80));
+    const auto* xbf = reinterpret_cast<const __nv_bfloat16*>(x);
+    for (int first = 0; first < columns; first += kMaxChunkCols) {
+        const int nc = std::min(kMaxChunkCols, columns - first);
+        const Map map{first, block, per};
+        auto* x81 = static_cast<px::X81*>(scratch);
+        auto* cand = reinterpret_cast<float2*>(static_cast<uint8_t*>(scratch) + x81_bytes_for(nc, kHiddenQ80));
+        launch_pdl(head_topk_quant_bf16_kernel<kHiddenQ80>, dim3((unsigned) nc), dim3(kHiddenQ80 / 8), 0, s, xbf, map, x81);
+        if (nc <= 8)
+            launch_pdl(head_topk_screen_score_kernel<kHiddenQ80, 1>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
+        else if (nc <= 16)
+            launch_pdl(head_topk_screen_score_kernel<kHiddenQ80, 2>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
+        else
+            launch_pdl(head_topk_screen_score_kernel<kHiddenQ80, 4>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc,
+                       (const px::X81*) x81, row_ids, nc, (int) rows, n_tiles, cand);
+        launch_pdl(head_topk_screen_exact_q80p_kernel, dim3((unsigned) nc), dim3(512), 0, s, xbf, map, q80p_weights,
+                   row_ids, n_tiles, (const float2*) cand, out, stride);
+    }
+    check("run_screened_q80p");
 }
 
 }  // namespace basalt::kernels::head_topk

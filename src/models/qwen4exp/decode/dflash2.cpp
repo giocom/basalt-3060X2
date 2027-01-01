@@ -105,8 +105,12 @@ void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
 
 uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
                                     const NativeHead::Form& head, int64_t n_vocab) {
+    const int cols = c.block * std::min(std::max(sessions, 1), kBatchSlots);
     if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
-        return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, c.block * std::min(std::max(sessions, 1), kBatchSlots));
+        return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, cols);
+    if (head.planes && n_embd == kernels::head_topk::kHiddenQ80 && c.top_k <= kernels::head_topk::kTop &&
+        basalt::core::exp_flag("df2_q80_screen", 1) != 0)
+        return Dflash2VocabMap::plan_bytes_q80p(vocab, n_vocab, c.top_k, cols);
     return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
 }
 
@@ -137,6 +141,19 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         topk_scr_ = dev(scr, ok);
         if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
         return true;
+    }
+    if (head->planes() && n_embd_ == kernels::head_topk::kHiddenQ80 && c_.top_k <= kernels::head_topk::kTop &&
+        basalt::core::exp_flag("df2_q80_screen", 1) != 0) {
+        const auto* q80w = static_cast<const uint8_t*>(head->weights());
+        if (!vocab_map_.init_q80p(vocab_, n_vocab, c_.top_k, "dflash2", err, q80w)) return false;
+        if (vocab_map_.screen() != nullptr) {
+            q80_planes_ = q80w;
+            const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
+            const size_t scr = kernels::head_topk::screen_scratch_bytes_for(scored, rows_max_, kernels::head_topk::kHiddenQ80);
+            topk_scr_ = dev(scr, ok);
+            if (!ok) { err = "dflash2: out of device memory for the Q8_0 head's top-k scratch"; return false; }
+            return true;
+        }
     }
     if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
     // the other heads score the whole vocabulary: a list given on its own (--draft-vocab) is refused, not ignored
@@ -254,7 +271,11 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
     const int64_t N = n_embd_;
     if (topk_scr_ != nullptr) {
         const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
-        if (vocab_map_.screen() != nullptr)
+        if (q80_planes_ != nullptr)
+            kernels::head_topk::run_screened_q80p(static_cast<const uint16_t*>(act_), D1, D1, D1, vocab_map_.screen(),
+                                                  q80_planes_, vocab_map_.map(), scored, lp_,
+                                                  kernels::kLogprobStride, topk_scr_, s);
+        else if (vocab_map_.screen() != nullptr)
             kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), D1, D1, D1, vocab_map_.screen(),
                                              i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
                                              kernels::kLogprobStride, topk_scr_, s);
@@ -475,7 +496,11 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
         const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab_;
-        if (vocab_map_.screen() != nullptr)
+        if (q80_planes_ != nullptr)
+            kernels::head_topk::run_screened_q80p(static_cast<const uint16_t*>(act_), count * D1, B, D1,
+                                                  vocab_map_.screen(), q80_planes_, vocab_map_.map(), scored, lp_,
+                                                  kernels::kLogprobStride, topk_scr_, s);
+        else if (vocab_map_.screen() != nullptr)
             kernels::head_topk::run_screened(static_cast<const uint16_t*>(act_), count * D1, B, D1, vocab_map_.screen(),
                                              i8_planes_, i8_scales_, vocab_map_.map(), scored, lp_,
                                              kernels::kLogprobStride, topk_scr_, s);

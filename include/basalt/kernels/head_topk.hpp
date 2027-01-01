@@ -12,7 +12,7 @@
 
 namespace basalt::kernels::head_topk {
 
-constexpr int kHidden = 2048, kTop = 16;
+constexpr int kHidden = 2048, kHiddenQ80 = 2560, kTop = 16;
 
 /// The device scratch of calls of up to `max_columns` columns over `rows` head rows.
 size_t scratch_bytes(int64_t rows, int max_columns);
@@ -41,5 +41,20 @@ void screen_pack(const uint8_t* planes, const float* row_scales, const int32_t* 
 void run_screened(const uint16_t* x, int columns, int block, int per, const void* screen, const uint8_t* planes,
                   const float* row_scales, const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch,
                   void* stream);
+
+/// Generalized 2-bit screening buffer / scratch sizing for hidden width `hidden` (kHidden or kHiddenQ80).
+size_t screen_bytes_for(int64_t rows, int hidden);
+size_t screen_scratch_bytes_for(int64_t rows, int max_columns, int hidden);
+
+/// Pack copy rows [row0, row0 + n) into `screen` (screen_bytes_for(n_cap, kHiddenQ80) bytes) from a Q8_0 bit-plane
+/// head (`q80p.cuh`, n_in = kHiddenQ80 = 2560).
+void screen_pack_q80p(const uint8_t* q80p_weights, const int32_t* row_ids, int64_t row0, int64_t n, void* screen,
+                      int64_t n_cap, void* stream);
+
+/// Two-stage screened top-16 per column for a Q8_0 bit-plane head (n_in = kHiddenQ80 = 2560): 2-bit tensor-core screen
+/// over `rows` rows, then exact Q8_0 rescore of each column's near-best candidates (up to 128).
+void run_screened_q80p(const uint16_t* x, int columns, int block, int per, const void* screen,
+                       const uint8_t* q80p_weights, const int32_t* row_ids, int64_t rows, float* out, int stride,
+                       void* scratch, void* stream);
 
 }  // namespace basalt::kernels::head_topk

@@ -16,6 +16,20 @@ uint64_t Dflash2VocabMap::plan_bytes(const FileRange& vocab, int64_t n_vocab, in
     return kernels::head_topk::scratch_bytes(n_vocab, max_columns);
 }
 
+uint64_t Dflash2VocabMap::plan_bytes_q80p(const FileRange& vocab, int64_t n_vocab, int top_k, int max_columns) {
+    std::vector<int32_t> base;
+    std::string err;
+    constexpr int H = kernels::head_topk::kHiddenQ80;
+    if (dflash2_head_mode(vocab.empty() ? 0 : vocab.size()) == Dflash2Head::Listed &&
+        dflash2_read_list(vocab, n_vocab, top_k, base, err)) {
+        const int64_t rows = dflash2_listed_rows((int64_t) base.size());
+        return kernels::head_topk::screen_scratch_bytes_for(rows, max_columns, H) +
+               kernels::head_topk::screen_bytes_for(rows, H) + (uint64_t) rows * 4;
+    }
+    return kernels::head_topk::screen_scratch_bytes_for(n_vocab, max_columns, H) +
+           kernels::head_topk::screen_bytes_for(n_vocab, H);
+}
+
 bool Dflash2VocabMap::init(const FileRange& vocab, int64_t n_vocab, int top_k, const char* tag, std::string& err,
                            const uint8_t* i8_planes, const float* i8_scales) {
     reset();
@@ -74,6 +88,79 @@ bool Dflash2VocabMap::init(const FileRange& vocab, int64_t n_vocab, int top_k, c
     return true;
 }
 
+bool Dflash2VocabMap::init_q80p(const FileRange& vocab, int64_t n_vocab, int top_k, const char* tag,
+                                std::string& err, const uint8_t* q80p_weights) {
+    reset();
+    if (q80p_weights == nullptr) return true;
+    constexpr int H = kernels::head_topk::kHiddenQ80;
+    const std::string area = std::string("basalt ") + tag;
+    const bool listed = dflash2_head_mode(vocab.empty() ? 0 : vocab.size()) == Dflash2Head::Listed;
+    if (listed) {
+        std::vector<int32_t> base;
+        if (!dflash2_read_list(vocab, n_vocab, top_k, base, err, tag)) return false;
+        n_base_ = (int64_t) base.size();
+        n_rows_ = dflash2_listed_rows(n_base_);
+        bool ok = cudaMalloc(&map_, (size_t) n_rows_ * 4) == cudaSuccess;
+        if (ok && cudaHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+            h_stage_ = nullptr;
+            ok = false;
+        }
+        if (ok && cudaEventCreateWithFlags(&stage_done_, cudaEventDisableTiming) != cudaSuccess) {
+            stage_done_ = nullptr;
+            ok = false;
+        }
+        if (!ok) {
+            (void) cudaGetLastError();
+            reset();
+            err = std::string(tag) + ": out of device memory for the draft vocabulary";
+            return false;
+        }
+        ctx_.reset(n_vocab, base.data(), n_base_);
+        if (cudaMemcpy(map_, base.data(), (size_t) n_base_ * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemset(map_ + n_base_, 0xff, (size_t) (n_rows_ - n_base_) * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            reset();
+            err = std::string(tag) + ": the draft vocabulary's map did not reach the device";
+            return false;
+        }
+    } else {
+        n_base_ = n_vocab;
+        n_rows_ = n_vocab;
+    }
+    q80p_weights_ = q80p_weights;
+    const size_t sb = kernels::head_topk::screen_bytes_for(n_rows_, H);
+    if (cudaMalloc(&screen_, sb) == cudaSuccess) {
+        bool pack_ok = cudaMemset(screen_, 0, sb) == cudaSuccess;
+        if (pack_ok) {
+            kernels::head_topk::screen_pack_q80p(q80p_weights_, map_, 0, n_base_, screen_, n_rows_, nullptr);
+            pack_ok = cudaDeviceSynchronize() == cudaSuccess;
+        }
+        if (!pack_ok) {
+            (void) cudaGetLastError();
+            cudaFree(screen_);
+            screen_ = nullptr;
+        }
+    } else {
+        (void) cudaGetLastError();
+        screen_ = nullptr;
+    }
+    if (screen_ == nullptr) {
+        reset();
+        if (listed) {
+            err = std::string(tag) + ": out of device memory for the Q8_0 2-bit draft screen";
+            return false;
+        }
+        return true;
+    }
+    if (listed)
+        basalt::log::info(area.c_str(), "draft head over %lld listed tokens and %lld context rows (Q8_0 2-bit screen, %.1f MiB)",
+                          (long long) n_base_, (long long) Dflash2CtxRows::kRows, (double) sb / 1048576.0);
+    else
+        basalt::log::info(area.c_str(), "draft head over %lld tokens (Q8_0 2-bit screen, %.1f MiB)",
+                          (long long) n_vocab, (double) sb / 1048576.0);
+    return true;
+}
+
 void Dflash2VocabMap::reset() {
     if (stage_pending_ && stage_done_ != nullptr) (void) cudaEventSynchronize(stage_done_);
     stage_pending_ = false;
@@ -83,6 +170,7 @@ void Dflash2VocabMap::reset() {
     if (map_ != nullptr) { cudaFree(map_); map_ = nullptr; }
     i8_planes_ = nullptr;
     i8_scales_ = nullptr;
+    q80p_weights_ = nullptr;
     n_base_ = 0;
     n_rows_ = 0;
 }
@@ -118,9 +206,14 @@ bool Dflash2VocabMap::send(const int32_t* anchors, int n, cudaStream_t s, const 
     for (int k = 0; k < u.spans; ++k) {
         ok = ok && cudaMemcpyAsync(map_ + n_base_ + u.first[k], h_stage_ + u.first[k], (size_t) u.n[k] * 4,
                                    cudaMemcpyHostToDevice, s) == cudaSuccess;
-        if (ok && screen_ != nullptr)
-            kernels::head_topk::screen_pack(i8_planes_, i8_scales_, map_, n_base_ + u.first[k], u.n[k], screen_,
-                                            n_rows_, s);
+        if (ok && screen_ != nullptr) {
+            if (q80p_weights_ != nullptr)
+                kernels::head_topk::screen_pack_q80p(q80p_weights_, map_, n_base_ + u.first[k], u.n[k], screen_,
+                                                     n_rows_, s);
+            else
+                kernels::head_topk::screen_pack(i8_planes_, i8_scales_, map_, n_base_ + u.first[k], u.n[k], screen_,
+                                                n_rows_, s);
+        }
     }
     if (!ok || cudaEventRecord(stage_done_, s) != cudaSuccess) {
         // a queued copy may still read the staging: it is free again only once the stream has drained

@@ -91,22 +91,61 @@ std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n_vocab)
     return "";
 }
 
+static bool parse_text_draft_list(const std::vector<uint8_t>& raw, std::vector<uint8_t>& bin_out) {
+    // Recognizes whitespace-separated non-negative decimal token IDs with optional `# ...` comment lines
+    // (the format of data/draft-vocab/*.txt). Returns false if any unexpected byte is present.
+    std::vector<int32_t> ids;
+    const size_t n = raw.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = raw[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { ++i; continue; }
+        if (c == '#') {
+            while (i < n && raw[i] != '\n') ++i;
+            continue;
+        }
+        if (c < '0' || c > '9') return false;
+        int64_t v = 0;
+        while (i < n && raw[i] >= '0' && raw[i] <= '9') {
+            v = v * 10 + (raw[i] - '0');
+            if (v > INT32_MAX) return false;
+            ++i;
+        }
+        ids.push_back((int32_t) v);
+    }
+    if (ids.empty()) return false;
+    bin_out.resize(ids.size() * 4);
+    std::memcpy(bin_out.data(), ids.data(), bin_out.size());
+    return true;
+}
+
 bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
     FileRange file(path);
     uint64_t sz = 0;
     if (!platform::file_size(path, sz)) { err = "cannot open " + path; return false; }
+    if (sz == 0) { err = "not a file of int32 token ids"; return false; }
     const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
-    if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
-    if (sz > most) {
+    const bool looks_txt = path.size() >= 4 && path.compare(path.size() - 4, 4, ".txt") == 0;
+    if (!looks_txt && sz > most) {
         err = std::to_string(sz) + " bytes: more than the " + std::to_string(most) + " a list for a vocabulary of " +
               std::to_string(n_vocab) + " can take";
         return false;
     }
+    if (looks_txt && sz > 64ull * 1024 * 1024) { err = "text draft vocabulary file is too large"; return false; }
     file.bytes = sz;   // read the size checked, not what the file holds by then
+    auto raw = std::make_shared<std::vector<uint8_t>>();
+    if (!read_range(file, *raw, err)) return false;
     auto bytes = std::make_shared<std::vector<uint8_t>>();
-    if (!read_range(file, *bytes, err)) return false;
+    if (looks_txt) {
+        if (!parse_text_draft_list(*raw, *bytes)) { err = "not a valid text list of token ids"; return false; }
+    } else if (sz % 4 != 0) {
+        if (!parse_text_draft_list(*raw, *bytes)) { err = "not a file of int32 token ids"; return false; }
+    } else {
+        bytes = raw;
+    }
     err = draft_list_check(*bytes, n_vocab);
     if (!err.empty()) return false;
+    file.bytes = bytes->size();
     file.held = std::move(bytes);
     out = std::move(file);
     return true;

@@ -99,6 +99,33 @@ static void lists() {
         const bool ok = dflash2_read_list(FileRange(fixture("dmtp_tag", few)), nv, top, base, err, "dmtp");
         check(!ok && err.rfind("dmtp: ", 0) == 0, "custom tag prefixes list errors");
     }
+    {
+        // human-readable .txt draft vocabulary file (comments + whitespace-separated ascending ids)
+        const std::string txt_path = "dflash2_vocab_test_text.txt";
+        FILE* f = std::fopen(txt_path.c_str(), "w");
+        if (f != nullptr) {
+            std::fprintf(f, "# comment line\n");
+            for (int i = 0; i < 64; ++i) std::fprintf(f, "%d%c", i * 3, (i % 8 == 7) ? '\n' : ' ');
+            std::fprintf(f, "1000 1001 # inline comment\n");
+            std::fclose(f);
+        }
+        std::vector<int32_t> base;
+        std::string err;
+        const bool ok = dflash2_read_list(FileRange(txt_path), nv, top, base, err);
+        check(ok && base.size() == 66 && base.front() == 0 && base.back() == 1001,
+              "a .txt list with comments and whitespace-separated ids is parsed");
+
+        const std::string bad_txt_path = "dflash2_vocab_test_bad.txt";
+        FILE* fb = std::fopen(bad_txt_path.c_str(), "w");
+        if (fb != nullptr) {
+            std::fprintf(fb, "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 bogus\n");
+            std::fclose(fb);
+        }
+        std::vector<int32_t> bad_base;
+        std::string bad_err;
+        check(!dflash2_read_list(FileRange(bad_txt_path), nv, top, bad_base, bad_err),
+              "a .txt list with a non-integer token is refused");
+    }
 }
 
 // The device's map of the context rows, written by played-back copies out of the staging.
