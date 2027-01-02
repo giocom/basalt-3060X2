@@ -1,7 +1,7 @@
 # Muse-Glimmer-1.5-30B-NVFP4 — 2× RTX 3060 12GB (`sm_86`) 포팅 및 최적화 리포트
 
-> **기준 베이스**: `upstream/main` (`v0.10.0+`, `208b5b203`) + `basalt-3060X2` `sm_86` 오버레이 (`main`, `basalt:sm86` 단일 이미지)
-> **최종 검증일**: 2026-12-23
+> **기준 베이스**: `upstream/main` (`v0.12.0+`) + `basalt-3060X2` `sm_86` 오버레이 (`main`, `basalt:sm86` 단일 이미지)
+> **최종 검증일**: 2027-01-02 (`ffe7cfb7f`, DFlash-2 `TP=2` 드래프터 샤딩 + 2-bit 스크리닝 헤드 + `conv` NVFP4)
 
 ---
 
@@ -111,6 +111,20 @@
   - **`32K` (`32,768`)**: `18,924 → 18,456 ms` (**`1,731.6 → 1,775.5 t/s`**, **`-2.47%`**)
   - **`64K` (`65,536`)**: `42,473 → 41,183 ms` (**`1,543.0 → 1,591.3 t/s`**, **`-3.04%`**, `-1.29 s`) — 256K 구간 추정 `-4.8%` (`-13.3 s`).
 
+### 3.9 DFlash-2 드래프터 3종 종합 가속 (`ffe7cfb7f`, `perf/museglimmer-draft-opt`)
+기존 `TP=2`에서도 5레이어 DFlash-2 드래프터(`dflash.blk.0..4`)와 `draft_head`는 GPU 0 단독(비그래프) + 6.1 MB FP32 P2P 로짓 푸시 구조여서 윈도우당 **`11.10 ms`**를 소모했습니다. 아래 3가지 최적화를 통해 **100% 무손실**을 유지하며 드래프터 지연을 **`6.48 ms` (`-41.6%`, 1.71× 가속)**까지 단축했습니다.
+
+1. **2-bit Lloyd-Max GPU0 스크리닝 `draft_head` (`src/kernels/cuda/head_topk_nvfp4_screen.cu`, 기본 ON, `BASALT_MG_DRAFT_HEAD_SCREEN=0`으로 비활성화)**:
+   - 로드 시 NVFP4 `output.weight`(단일 또는 `TP=2` 2-샤드 P2P)를 CUDA0에 청크-메이저 2-bit Lloyd-Max 코드로 패킹(`321.4 MiB`, `cos=0.941`, 패킹 `~354 ms`).
+   - `sm_86` `m16n8k32.s8.s8` INT8 Tensor Core로 202K 어휘 전체를 스크리닝(`kChunkStride=144` SMEM 뱅크 충돌 제거, `STACK:0`), 결정론적 2단계 히스토그램으로 top-64 후보를 선별한 뒤 원본 NVFP4 가중치로 정밀 재채점(`worst rel err 1.43e-07`, 단일·2-샤드 비트 일치).
+   - 전체 202K GEMM + 6.1 MB P2P 로짓 푸시를 제거하고 `TP=2` 드래프터 CUDA Graph 캡처를 해금 (`head+tree 2.66 → 1.26 ms`).
+2. **DFlash-2 `conv_a`/`conv_f` NVFP4 양자화 (`nvfp4p::from_bf16`, 기본 ON, `BASALT_MG_DRAFT_CONV_NVFP4=0`으로 비활성화)**:
+   - 5레이어 × 2개 BF16 `[1664][6656]` 동적 컨볼루션 프로젝션을 로드 시 NVFP4로 압축 (`221.5 → 62.3 MiB`, `-159 MiB` VRAM, `-0.55 ms/win`).
+3. **5레이어 DFlash-2 드래프터 `TP=2` 샤딩 (기본 ON, `BASALT_MG_TP_DRAFTER=0`으로 비활성화)**:
+   - `dflash.blk.0..4`의 `attn_q/k/v/o`·`ffn_gate/up/down`을 `CUDA0 + CUDA1`에 50/50 샤딩(`32Q/8KV → 16Q/4KV`, `FFN 19968 → 9984/GPU`), `conv_a/f` 및 norm 복제, 드래프터 KV 링 50/50 분할(`10.6 MiB/GPU`).
+   - 듀얼 랭크 락스텝 CUDA Graph (`TpSoloGraph`: `draft_solo`·`draft_commit`), 비그래프·배치 폴백 동시 스레드 제출(`run_tp_direct`), 프리필 `PromptPath::draft_commit` 시 Rank 1 유휴 프롬프트 버퍼 + `wgemm` 오버랩 커밋.
+   - GPU 0/1 가중치 VRAM 균형화 (`STQ-3.50bpw-Attn4.00-KO-DFlash2` 기준): `CUDA0 7.43 / CUDA1 5.61 GiB` → **`CUDA0 6.60 / CUDA1 6.28 GiB`** (2-bit 스크리너 `321.4 MiB`를 포함해도 **CUDA0 순 `-529 MiB`** 절감).
+
 ---
 
 ## 4. 단계별 벤치마크 종합 (`basalt-bench` & 실서버)
@@ -126,6 +140,19 @@
 | **`--spec 0` 단독 디코드** | 4.06 t/s (246.5 ms) | 20.85 t/s (48.0 ms) | 35.0 t/s (28.6 ms) | 35.0 t/s | **35.0 t/s (28.6 ms)** | **8.62×** |
 | **DFlash-2 draft / verify** | 38.5 / 261.7 ms | 11.2 / 72.5 ms | 11.1 / 48.3 ms | 11.1 / 48.3 ms | **11.0 / 48.3 ms** *(REFUSAL=ON 동일)* | **5.4×** |
 
+### 4.1 `STQ-3.50bpw-Attn4.00-KO-DFlash2` (`TP=2`) DFlash-2 3종 가속 A/B 실측 (`ffe7cfb7f`)
+
+> 환경: 2× RTX 3060 12GB (`--gpu 0,1 --gpu-mode tensor --kv int8 --max-context 65536 --vram-reserve-mib 300`, `BASALT_STQ_PROMPT_MODE=i8`, `basalt-bench --seed 42`)
+
+| 지표 | 베이스라인 (OFF) | **최적화 적용 (ALL ON, `ffe7cfb7f`)** | 변화 |
+| :--- | ---: | ---: | ---: |
+| **드래프터 지연 (`conv`, 128t 그리디)** | `11.10 ms/win` | **`6.48 ms/win`** | **`-41.6%` (`1.71×`)** |
+| **드래프터 지연 (`struct`, 128t 그리디)** | `11.13 ms/win` | **`6.64 ms/win`** | **`-40.3%` (`1.68×`)** |
+| **`basalt-bench tg conv`** | `84.0 tok/s` *(acc `21.3%`)* | **`91.2 tok/s`** *(acc `21.0%`)* | **`+8.6%` (`+7.2 t/s`)** |
+| **`basalt-bench tg struct`** | `383.0 tok/s` *(acc `95.8%`)* | **`396.6 tok/s`** *(acc `95.8%`)* | **`+3.6%` (`+13.6 t/s`)** |
+| **`basalt-bench tg prose`** | `55.9 tok/s` *(acc `11.9%`)* | **`61.1 tok/s`** *(acc `11.9%`)* | **`+9.3%` (`+5.2 t/s`)** |
+| **가중치 배치 (`CUDA0 / CUDA1`)** | `7.43 / 5.61 GiB` | **`6.60 / 6.28 GiB`** *(+`0.31 GiB` screen)* | **CUDA0 순 `-529 MiB`** |
+
 ---
 
 ## 5. 패리티 및 안정성 검증 요약
@@ -138,6 +165,10 @@
 - 실서버 복합 검증 (`TP=2`, `256K`, `VISION=ON`): 13.5K 장문 프리필 (`1,711 t/s`) + `1024×768` PNG 이미지 비전 요청 (`HTTP 200`, 정확한 내용 인식) + 후속 텍스트 턴 연속 통과
 - `REFUSAL=ON` 검증: `basalt config check` 통과, `control vector mode = project, dir = per-layer, layers 1..51 (51 steered)` 로드 및 1,200토큰 fast-i8 프리필·디코드 정상 통과
 - 마지막 층 KV-only 프리필 비트 패리티 (`--no-prompt-skip` vs 기본값): `2,300`토큰(fast-i8 + fallback + 16생성, 3,232,768 FP32 로짓), `1,200`토큰 + `REFUSAL=ON` cvec 1..51(1,616,384 로짓), `16,384` 프리필(202,048 로짓) **전 항목 `bitwise_equal=True`, `max_abs_diff=0.000e+00`**
+- **DFlash-2 3종 가속 (`ffe7cfb7f`) 회귀·패리티 검증**:
+  - 단위 테스트: `head_topk_nvfp4_screen_test` (`worst rel err 1.43e-07`, 0 failures, 단일 vs 2-샤드 비트 일치), `head_topk_parity`, `museglimmer_split_test`, `museglimmer_draft_ring`, `museglimmer_stq_dense_parity`, `museglimmer_stq_prompt_parity` **ALL PASS**
+  - 100% 무손실 그리디 패리티 (`--spec 0` 대비): `conv.ids` **128/128**, `struct.ids` **128/128**, 장문 `2,500t` 프리필 **64/64**, 멀티청크 `5,000t` 프리필 **64/64**, `BASALT_MG_DRAFT_HEAD_SCREEN=0` 폴백 **32/32** 완전 일치
+  - `PT_TLS`: `0x3220` (`12,832 B < 16 KiB` 안전 마진 유지)
 
 ---
 
@@ -165,6 +196,10 @@ VISION=ON                           # ViT-G/14 dynamic (TP=2 시 GPU 1 오프로
 REFUSAL=OFF                         # ON 시 Muse-Glimmer-1.5-30B-refusal-direction.gguf (project, 1..51) 자동 적용
 REFUSAL_SCALE=1.0                   # 선택: 투영 강도 (기본 1.0)
 # REFUSAL_LAYER_RANGE=1 51          # 선택: 적용 레이어 범위 오버라이드
+# DFlash-2 드래프터 가속 토글 (기본 모두 ON; A/B 비교 시 0으로 비활성화 가능)
+# BASALT_MG_TP_DRAFTER=1            # 5레이어 DFlash-2 TP=2 샤딩 + 듀얼 랭크 CUDA Graph
+# BASALT_MG_DRAFT_HEAD_SCREEN=1     # 2-bit Lloyd-Max GPU0 스크리닝 draft_head
+# BASALT_MG_DRAFT_CONV_NVFP4=1      # DFlash-2 conv_a/conv_f NVFP4 양자화
 ```
 
 ### 참고: INT4 (`fractional_q4`) 체크포인트에 대해
