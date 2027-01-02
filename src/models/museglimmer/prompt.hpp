@@ -31,6 +31,7 @@ class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+struct TpShared;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -82,7 +83,7 @@ public:
     /// [split] On the main card after both forwards: finish the earlier sum without touching the later one.
     void finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st);
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier = false);
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier = false, TpShared* tp = nullptr);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input

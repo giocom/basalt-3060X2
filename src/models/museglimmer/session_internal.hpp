@@ -339,6 +339,8 @@ private:
     // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
     // read on the card
     void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+    void run_tp_solo(TpSoloGraph& gr, const DraftScratch& d0, const DraftScratch& d1, int rows, int n,
+                     const std::function<void(int)>& body_rank);
     void drop_draft_graphs();
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
@@ -375,6 +377,8 @@ private:
     void draft_solo(int32_t anchor, int64_t pos, int B);
     void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
                       cudaStream_t s);
+    void draft_layers_tp_rank(int rank, const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S,
+                              const int* r0, int R, cudaStream_t s);
     void draft_head(const void* packed, int rows, cudaStream_t s);
     void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
@@ -435,6 +439,8 @@ private:
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
+    TpSoloGraph tp_block_graph_;             // [TP=2 drafter] dual-rank draft_solo
+    std::map<int, TpSoloGraph> tp_commit_graphs_; // [TP=2 drafter] dual-rank draft_commit
 };
 
 }  // namespace basalt::models::museglimmer

@@ -23,7 +23,7 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
-                int64_t hraw_rows = -1, const Geometry* ws_extra_g = nullptr) {
+                int64_t hraw_rows = -1, const Geometry* ws_extra_g = nullptr, bool tp_draft_rank1 = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -42,8 +42,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     // Its head runs between prompts. The image encoder can park these planes, so never
     // capture a pointer into them with vision enabled.
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
-    const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
-    const int64_t B = main ? (blog ? R : kRows) : 0;
+    const bool drafts = (role != Shared::Role::Later || tp_draft_rank1) && drafter && g.draft.layers > 0;
+    const int64_t B = main ? (blog ? R : kRows) : (tp_draft_rank1 ? (sessions > 1 ? R : kRows) : 0);
     const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
     const int64_t hr = hraw_rows > 0 ? hraw_rows : g.vocab_rows();
     const int64_t hraw = (main || hraw_rows > 0) && !reuse ? R * hr : 0;
@@ -66,7 +66,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     }
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
     // Side prefill runs body with zero head rows and commits the context. It never proposes a block.
-    if (drafts) lay_draft(s.draft, g, R, B, a, battn);
+    if (drafts) lay_draft(s.draft, g, R, B, a, battn, tp_draft_rank1);
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n, mx8);
     if (ws_extra_g) {
         size_t ep = 0, et = 0;
@@ -161,9 +161,11 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
 }
 
 uint64_t tp_card_scratch_bytes(const Geometry& rank_g, const Geometry& full_g, int sessions, bool main, bool drafter,
-                               bool has_stq, int64_t vr1_in, int vrows) {
+                               bool has_stq, int64_t vr1_in, int vrows, bool tp_draft) {
     const int R = std::max(vrows, window_rows(sessions));
-    const bool use_draft = main && drafter && full_g.draft.layers > 0;
+    const bool has_d = drafter && full_g.draft.layers > 0;
+    const bool use_draft = has_d && (main || tp_draft);
+    const bool tp_draft_r1 = !main && tp_draft && has_d;
     const int64_t Vr = full_g.vocab_rows();
     const int64_t Vr1 = vr1_in > 0 ? vr1_in : (Vr - ((Vr / 128 + 1) / 2) * 128);
     uint64_t sum = 0;
@@ -173,15 +175,20 @@ uint64_t tp_card_scratch_bytes(const Geometry& rank_g, const Geometry& full_g, i
         return mark;
     };
     Shared s;
-    lay_shared(s, rank_g, R, main ? sessions : 1, count, main ? Shared::Role::Main : Shared::Role::Later, use_draft,
-               has_stq, false, 0, 0, false, false, main ? Vr : Vr1, &full_g);
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(rank_g, use_draft, has_stq));
+    lay_shared(s, rank_g, R, (main || tp_draft_r1) ? sessions : 1, count,
+               main ? Shared::Role::Main : Shared::Role::Later, use_draft,
+               has_stq, false, 0, 0, false, false, main ? Vr : Vr1, &full_g, tp_draft_r1);
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(rank_g, main && has_d, has_stq));
     sum += core::cuda_malloc_bytes((size_t) TpSync::kSlots * (size_t) R * (size_t) full_g.n_embd * 4);
     if (main) {
         int32_t* pick = nullptr;
         float* lp = nullptr;
         DraftState ds;
         for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, full_g, R, count);
+    } else if (tp_draft_r1) {
+        const uint64_t rings = core::cuda_malloc_bytes(draft_rings_slab_bytes(rank_g.draft));
+        const uint64_t blk = core::cuda_malloc_bytes(4 * kRows * 4);
+        sum += (uint64_t) std::max(sessions, 1) * (rings + blk);
     }
     return sum;
 }
@@ -202,7 +209,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     };
     const bool is_tp = m.tp();
     const Geometry& sg = is_tp ? m.rank_geo() : m.geo();
-    const bool use_draft = m.has_drafter() && tp_rank != 1;
+    const bool tp_draft_r1 = is_tp && tp_rank == 1 && m.tp_draft();
+    const bool use_draft = m.has_drafter() && (tp_rank != 1 || m.tp_draft());
     const int64_t hraw_rows = (is_tp && tp_rank == 1) ? m.tp_vr1() : (is_tp ? m.geo().vocab_rows() : -1);
     const int n_slots = (!is_tp && m.kv_host_vmm() && window) ? m.kv_stage_slots() : 0;
     const bool alias = !is_tp && main && m.kv_alias_prompt();
@@ -211,7 +219,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, sg, R, window ? m.sessions() : 1, a, role, use_draft, m.pack().has_stq, m.pack().mx8, kv_stage,
                alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(),
-               hraw_rows, is_tp ? &m.geo() : nullptr);
+               hraw_rows, is_tp ? &m.geo() : nullptr, tp_draft_r1);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
@@ -258,6 +266,10 @@ Session::~Session() {
     clear_graphs();
     if (m_.tp()) {
         const core::OnDevice on(m_.device_of(1));
+        if (ds_) {
+            if (ds_->tp_rings_dev) cudaFree(ds_->tp_rings_dev);
+            if (ds_->tp_blk) cudaFree(ds_->tp_blk);
+        }
         for (cudaEvent_t e : tp_stage_ev_)
             if (e) cudaEventDestroy(e);
     }
@@ -284,7 +296,8 @@ bool Session::init(std::string& err) {
     pooled_.clear();
     pooled_.resize((size_t) m_.num_cards());
     if (m_.tp()) tp_caches_.assign((size_t) g_.n_layers, SegKv{});
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
+    const Geometry& dg_geo = m_.tp_draft() ? m_.rank_geo() : g_;
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(dg_geo, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.num_cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
@@ -366,12 +379,28 @@ bool Session::init(std::string& err) {
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
+        pool_draft_rings(dg_geo, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
+        }
+        if (ok && m_.tp_draft()) {
+            const uint64_t rbytes = draft_rings_slab_bytes(dg_geo.draft);
+            const core::OnDevice on1(m_.device_of(1));
+            if (cudaMalloc(&ds_->tp_rings_dev, rbytes) != cudaSuccess ||
+                cudaMemset(ds_->tp_rings_dev, 0, rbytes) != cudaSuccess ||
+                cudaMalloc(&ds_->tp_blk, 4 * kRows * 4) != cudaSuccess) {
+                ok = false;
+            } else {
+                init_draft_rings(dg_geo.draft, static_cast<uint8_t*>(ds_->tp_rings_dev), ds_->tp_dk, ds_->tp_dv);
+            }
+            for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->tp_cpos_h, kBatchRows * 12},
+                                {(void**) &ds_->tp_blk_h, 4 * kRows * 4}}) {
+                if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
+                else if (ok) pinned_.push_back(*p);
+            }
         }
     }
     draws_.init((int) g_.n_vocab, [this](size_t bytes) {

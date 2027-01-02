@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/graph.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -26,7 +27,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -34,18 +38,22 @@ namespace basalt::models::museglimmer {
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    Mat conv_a_nv, conv_f_nv;                             ///< optional NVFP4 quantized copy (-159 MiB VRAM, faster draft)
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
 
 struct DraftWeights {
-    DraftGeometry g;
-    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
-    const float *hidden_norm = nullptr, *norm = nullptr;
-    const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
-    const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
-    std::vector<DraftLayer> layers;
+    DraftGeometry g;                                      ///< rank drafter geometry (halved n_head/n_kv/n_ff when tp_draft)
+    Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E] (rank 0)
+    const float *hidden_norm = nullptr, *norm = nullptr;  ///< rank 0
+    const float* tp_hidden_norm = nullptr;                ///< [TP=2 drafter] rank 1 copy of hidden_norm
+    const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E] (rank 0)
+    const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank] (rank 0)
+    std::vector<DraftLayer> layers;                       ///< rank 0 (full or rank-0 shard)
+    std::vector<DraftLayer> tp_layers;                    ///< [TP=2 drafter] rank 1 shard
     uint64_t bytes = 0;
+    uint64_t tp_bytes[2] = {0, 0};
 };
 
 /// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
@@ -80,7 +88,9 @@ constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::Dra
 constexpr float kTreeTemp = 1.0f / 0.6f;
 
 struct DraftState {
-    std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
+    std::vector<uint16_t*> dk, dv;         ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
+    std::vector<uint16_t*> tp_dk, tp_dv;   ///< [TP=2 drafter] rank 1 fp16 [cells][n_kv/2][hd]
+    void* tp_rings_dev = nullptr;          ///< [TP=2 drafter] single device allocation on CUDA1 backing tp_dk/tp_dv
     int64_t cells = 0;
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
@@ -92,8 +102,11 @@ struct DraftState {
     int32_t* tok_h = nullptr;        ///< pinned staging: a block's tokens [kRows], positions [kRows][3], a commit's positions
     int32_t* pos_h = nullptr;
     int32_t* cpos_h = nullptr;       ///< [kBatchRows][3]
+    int32_t* tp_cpos_h = nullptr;    ///< [TP=2 drafter] pinned staging for rank 1 cpos
     int32_t* blk = nullptr;          ///< device [4 kRows]: a lone session's block, its tokens [B], then its positions [B][3]
+    int32_t* tp_blk = nullptr;       ///< [TP=2 drafter] rank 1 device [4 kRows]
     int32_t* blk_h = nullptr;        ///< its pinned staging
+    int32_t* tp_blk_h = nullptr;     ///< [TP=2 drafter] pinned staging for rank 1 blk
     int pending = 0;                 ///< drafts the last draft_begin started
     /// The block's drafts as a best-first tree (kernels::candidate_tree over the same candidates, the anchor its root): a
     /// solo window's drafts are its first nodes (draft_end), verified as a tree (tree_window). Device, then its pinned copy.
@@ -137,9 +150,50 @@ struct SoloGraph {
     }
 };
 
+/// Dual-rank lockstep CUDA graph for a TP=2 sharded drafter pass (rank 1 captured & launched first, then rank 0).
+struct TpSoloGraph {
+    core::CapturedGraph graph[2];
+    bool failed = false;
+    std::vector<uint16_t*> dk, dv, tp_dk, tp_dv;
+    const DraftScratch* sc0 = nullptr;
+    const DraftScratch* sc1 = nullptr;
+    int rp = 0, rn = 0;
+
+    bool holds(const DraftState& ds, const DraftScratch* s0, const DraftScratch* s1, int rows, int n) const {
+        return dk == ds.dk && dv == ds.dv && tp_dk == ds.tp_dk && tp_dv == ds.tp_dv && s0 == sc0 && s1 == sc1 && rows == rp && n == rn;
+    }
+    void bind(const DraftState& ds, const DraftScratch* s0, const DraftScratch* s1, int rows, int n) {
+        graph[0] = core::CapturedGraph();
+        graph[1] = core::CapturedGraph();
+        failed = false;
+        dk = ds.dk, dv = ds.dv, tp_dk = ds.tp_dk, tp_dv = ds.tp_dv;
+        sc0 = s0, sc1 = s1, rp = rows, rn = n;
+    }
+};
+
 /// Whether a block at `pos` may replay from a graph, over rings that hold the rows from `from` on: the graph's rows start where
 /// the window does, so the rings must hold all of the window, or the whole text.
 inline bool can_graph_draft(int64_t from, int64_t pos, int64_t window) { return from == 0 || from <= pos - window + 1; }
+
+/// Launch ungraphed lockstep TP=2 work concurrently on both ranks so lazy kernel loading / cudaFuncSetAttribute
+/// on rank 1 cannot block the host from submitting rank 0's matching tp_bcast / tp_allreduce.
+inline void run_tp_direct(int dev0, int dev1, const std::function<void(int)>& body_rank) {
+    std::exception_ptr e1;
+    std::thread t1([&] {
+        try {
+            const core::OnDevice on1(dev1);
+            body_rank(1);
+        } catch (...) {
+            e1 = std::current_exception();
+        }
+    });
+    {
+        const core::OnDevice on0(dev0);
+        body_rank(0);
+    }
+    t1.join();
+    if (e1) std::rethrow_exception(e1);
+}
 
 inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     const DraftGeometry& d = g.draft;
@@ -166,12 +220,15 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    const std::vector<DraftLayer>* layers_override = nullptr;  // rank-1 layers when TP=2 drafter
+    const TpSync* tp_sync = nullptr;                           // non-null -> All-Reduce after O and Down
 
+    const DraftLayer& Lref(int l) const { return (layers_override ? *layers_override : w.layers)[(size_t) l]; }
     spec::dflash2::LayerVecs layer(int l) const {
-        const DraftLayer& L = w.layers[(size_t) l];
+        const DraftLayer& L = Lref(l);
         return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
     }
-    int ff() const { return w.g.n_ff; }
+    int ff() const { return g.draft.n_ff; }
     const void* norm(spec::dflash2::Kind, int, const float* x, const float* nw, int R) {
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
         return abuf;
@@ -188,13 +245,20 @@ struct DraftOps {
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
-        const DraftLayer& L = w.layers[(size_t) l];
+        const DraftLayer& L = Lref(l);
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
-            c.fmt = kernels::wgemm::Format::Bf16;
-            c.K = g.n_embd;
-            c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+            const Mat& m = (k == spec::dflash2::Kind::ConvA) ? L.conv_a_nv : L.conv_f_nv;
+            if (m.w) {
+                c.fmt = kernels::wgemm::Format::Nvfp4;
+                c.K = m.K;
+                c.m[0] = mat(m, y, dyn);
+            } else {
+                c.fmt = kernels::wgemm::Format::Bf16;
+                c.K = g.n_embd;
+                c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+            }
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
             c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -202,9 +266,12 @@ struct DraftOps {
             c.m[0] = mat(m, y, m.rows);
         }
         run(c, a, R);
+        if (tp_sync && (k == spec::dflash2::Kind::O || k == spec::dflash2::Kind::Down)) {
+            tp_allreduce_f32(y, y, R * (int) g.n_embd, *tp_sync, s);
+        }
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
-        const DraftLayer& L = w.layers[(size_t) l];
+        const DraftLayer& L = Lref(l);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -215,7 +282,7 @@ struct DraftOps {
         run(c, a, R);
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
-        const DraftLayer& L = w.layers[(size_t) l];
+        const DraftLayer& L = Lref(l);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -227,7 +294,7 @@ struct DraftOps {
         run(c, a, R);
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
-        const DraftLayer& L = w.layers[(size_t) l];
+        const DraftLayer& L = Lref(l);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -286,13 +353,15 @@ inline int64_t draft_attn_floats(const DraftGeometry& d, int64_t B) {
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it). The
 /// blocks' attention takes `battn` when the caller has draft_attn_floats free for it.
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, float* battn = nullptr) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, float* battn = nullptr,
+               bool rank1_only = false) {
     const DraftGeometry& d = g.draft;
     // The taps consume R target rows. A pass through the drafter takes B rows, one block for a lone session.
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
-    s.dacc = f(R * E), s.dtmp = f(R * E);
+    s.dacc = f(R * E);
+    if (!rank1_only) s.dtmp = f(R * E);
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
@@ -303,11 +372,14 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
-    s.sel = f(B * d.rank);
-    s.lp = f(kRows * kernels::kLogprobStride);
-    s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
-    s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
-    s.tok = i(B), s.bpos = i(B * 3);
+    if (!rank1_only) {
+        s.sel = f(B * d.rank);
+        s.lp = f(kRows * kernels::kLogprobStride);
+        s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+        s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
+        s.tok = i(B);
+    }
+    s.bpos = i(B * 3);
 }
 
 }  // namespace basalt::models::museglimmer

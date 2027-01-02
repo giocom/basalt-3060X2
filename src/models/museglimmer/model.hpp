@@ -262,10 +262,12 @@ public:
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const Mat& head(int rank) const { return tp_ ? tp_head_[rank] : head_; }
+    const void* draft_head_screen() const { return draft_head_screen_; }
     const float* output_norm() const { return output_norm_; }
     const float* output_norm(int rank) const { return tp_ ? tp_output_norm_[rank] : output_norm_; }
     /// [TP=2] Tensor-parallel state
     bool tp() const { return tp_; }
+    bool tp_draft() const { return tp_draft_; }
     TpLink tp_link() const { return tp_link_; }
     int64_t tp_vr0() const { return tp_vr0_; }
     int64_t tp_vr1() const { return tp_vr1_; }
@@ -407,6 +409,7 @@ private:
     uint64_t card_spare_ = 0;
     // [TP=2]
     bool tp_ = false;
+    bool tp_draft_ = false;
     int tp_devs_[2] = {0, 0};
     TpLink tp_link_ = TpLink::P2P;
     int64_t tp_vr0_ = 0, tp_vr1_ = 0;
@@ -415,6 +418,7 @@ private:
     Mat tp_head_[2];
     float* tp_output_norm_[2] = {nullptr, nullptr};
     uint64_t tp_weight_bytes_[2] = {0, 0};
+    void* draft_head_screen_ = nullptr;
 };
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
@@ -483,6 +487,9 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
 /// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
 void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
+/// Total device bytes for one rank's drafter KV rings (aligned per-layer strides) and pointer setup over a contiguous slab.
+uint64_t draft_rings_slab_bytes(const DraftGeometry& d);
+void init_draft_rings(const DraftGeometry& d, uint8_t* slab, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,

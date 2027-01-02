@@ -17,7 +17,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include <chrono>
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -63,19 +65,26 @@ uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
-uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
-    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+uint64_t draft_rings_slab_bytes(const DraftGeometry& d) {
+    return d.layers > 0 ? 2 * (uint64_t) d.layers * ring_stride(d) : 0;
 }
 
-void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
-    const uint64_t st = ring_stride(g.draft);
-    uint8_t* p = at + logits_bytes(g, rows);
-    dk.assign((size_t) g.draft.layers, nullptr);
-    dv.assign((size_t) g.draft.layers, nullptr);
-    for (int l = 0; l < g.draft.layers; ++l) {
+void init_draft_rings(const DraftGeometry& d, uint8_t* p, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
+    const uint64_t st = ring_stride(d);
+    dk.assign((size_t) d.layers, nullptr);
+    dv.assign((size_t) d.layers, nullptr);
+    for (int l = 0; l < d.layers; ++l) {
         dk[(size_t) l] = (uint16_t*) (p + 2 * (uint64_t) l * st);
         dv[(size_t) l] = (uint16_t*) (p + (2 * (uint64_t) l + 1) * st);
     }
+}
+
+uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
+    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? draft_rings_slab_bytes(g.draft) : 0);
+}
+
+void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
+    init_draft_rings(g.draft, at + logits_bytes(g, rows), dk, dv);
 }
 
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8) {
@@ -454,7 +463,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (req.draft && g.draft.layers > 0) {
             const uint64_t wb_before = weight_bytes_;
             if (!load_drafter(reads, file, err)) return fail(err);
-            tp_weight_bytes_[0] += (weight_bytes_ - wb_before);
+            if (!tp_draft_) tp_weight_bytes_[0] += (weight_bytes_ - wb_before);
         }
     } else {
         if (!defer_embd && !load_embd()) return fail(err);
@@ -881,6 +890,52 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
+    {
+        const Geometry& g = pack_.geo;
+        const char* env_scr = std::getenv("BASALT_MG_DRAFT_HEAD_SCREEN");
+        const bool want_scr = !(env_scr && env_scr[0] == '0');
+        const bool can_scr = want_scr && has_drafter() && !pack_.mx8 && !cut_.split() &&
+                             g.n_embd == basalt::kernels::head_topk::kHiddenMg &&
+                             g.draft.top_k == basalt::kernels::head_topk::kTop &&
+                             (!tp_ || tp_link_ == TpLink::P2P);
+        if (can_scr) {
+            const uint64_t scr_b = (uint64_t) basalt::kernels::head_topk::nvfp4_screen_bytes(g.n_vocab, (int) g.n_embd);
+            const uint64_t active_s = std::max<uint64_t>((uint64_t) sessions.size(), 1);
+            const uint64_t need0 = active_s * one_conv(0) + (floor_extras_.empty() ? 0 : floor_extras_[0]);
+            uint64_t room0 = 0;
+            {
+                const core::OnDevice on(device_of(0));
+                room0 = pool_room(0);
+            }
+            if (scr_b > 0 && room0 >= need0 + scr_b + (64ull << 20)) {
+                load_dev_ = device_of(0);
+                void* p = device_buf(scr_b);
+                if (p) {
+                    const core::OnDevice on(device_of(0));
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const Mat& h0 = head(0);
+                    const uint8_t* h1_w = tp_ ? head(1).w : nullptr;
+                    const int64_t vr1 = tp_ ? tp_vr1_ : 0;
+                    basalt::kernels::head_topk::nvfp4_screen_pack(
+                        h0.w, h0.rows, h1_w, vr1, h0.scale, g.n_vocab, (int) g.n_embd, p, clear_streams_[0]);
+                    if (cudaStreamSynchronize(clear_streams_[0]) == cudaSuccess) {
+                        draft_head_screen_ = p;
+                        const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        basalt::log::info("basalt museglimmer",
+                                          "draft head 2-bit screen: %.1f MiB on CUDA%d (packed in %.1f ms%s)",
+                                          (double) scr_b / (double) kMiB, device_of(0), ms,
+                                          tp_ ? ", TP=2 draft CUDA graph enabled" : "");
+                    }
+                }
+            } else if (scr_b > 0) {
+                basalt::log::info("basalt museglimmer",
+                                  "draft head 2-bit screen skipped (needs %.0f MiB + headroom, %.0f MiB free past KV floor)",
+                                  (double) scr_b / (double) kMiB,
+                                  room0 > need0 ? (double) (room0 - need0) / (double) kMiB : 0.0);
+            }
+        }
+    }
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
     const uint64_t active_slots = std::max<uint64_t>((uint64_t) sessions.size(), 1);

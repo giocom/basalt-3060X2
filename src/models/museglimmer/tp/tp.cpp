@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -73,11 +74,33 @@ bool tp_geometry_ok(const Pack& pack, bool vision, int64_t& vr0, int64_t& vr1, s
     return true;
 }
 
-Geometry make_rank_geo(const Geometry& g) {
+bool tp_drafter_ok(const Pack& pack) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const char* env = std::getenv("BASALT_MG_TP_DRAFTER");
+    if (env && env[0] == '0') return false;
+    if (pack.mx8) return false;
+    const Geometry& g = pack.geo;
+    const DraftGeometry& d = g.draft;
+    if (d.layers <= 0 || d.n_head < 2 || d.n_head % 2 != 0 || d.n_kv < 2 || d.n_kv % 2 != 0 || d.n_ff % 2 != 0)
+        return false;
+    const int64_t E = g.n_embd;
+    const int64_t qd_h = (int64_t) (d.n_head / 2) * d.hd;
+    const int64_t kd_h = (int64_t) (d.n_kv / 2) * d.hd;
+    const int64_t ff_h = d.n_ff / 2;
+    return nvfp4p::fits(qd_h, E) && nvfp4p::fits(kd_h, E) && nvfp4p::fits(E, qd_h) &&
+           nvfp4p::fits(ff_h, E) && nvfp4p::fits(E, ff_h);
+}
+
+Geometry make_rank_geo(const Geometry& g, bool tp_draft = false) {
     Geometry r = g;
     r.n_head = g.n_head / 2;
     r.n_kv = g.n_kv / 2;
     r.n_ff = g.n_ff / 2;
+    if (tp_draft) {
+        r.draft.n_head = g.draft.n_head / 2;
+        r.draft.n_kv = g.draft.n_kv / 2;
+        r.draft.n_ff = g.draft.n_ff / 2;
+    }
     return r;
 }
 
@@ -108,7 +131,8 @@ bool MuseGlimmerModel::tp_open(const model::GpuCards& gpus, std::string& err) {
         }
     }
     tp_ = true;
-    tp_geo_ = make_rank_geo(pack_.geo);
+    tp_draft_ = flags_.draft && tp_link_ == TpLink::P2P && tp_drafter_ok(pack_);
+    tp_geo_ = make_rank_geo(pack_.geo, tp_draft_);
     tp_weight_bytes_[0] = tp_weight_bytes_[1] = 0;
     // Match split-K / SM planning to the main card so both ranks use identical product schedules
     kernels::wgemm::plan_device(tp_devs_[0]);
@@ -520,7 +544,7 @@ model::Result MuseGlimmerModel::tp_fit(int64_t want, uint64_t vision_extra) {
         core::KvFloorShape shape = kv_floor_shape(rank_pack, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, g.n_layers, r == 0);
         shape.label = "CUDA" + std::to_string(tp_devs_[r]);
         const uint64_t own =
-            tp_card_scratch_bytes(tp_geo_, g, n_sess, r == 0, has_drafter(), pack_.has_stq, tp_vr1_, verify_rows()) +
+            tp_card_scratch_bytes(tp_geo_, g, n_sess, r == 0, has_drafter(), pack_.has_stq, tp_vr1_, verify_rows(), tp_draft_) +
             kTpCardSlack + (r == 0 ? kSessionOwn : 0);
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -565,9 +589,10 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;
     }
-    const Geometry rg = make_rank_geo(g);
     const int n_sess = std::max(ask.req.sessions, 1);
     const bool draft = ask.req.draft && g.draft.layers > 0;
+    const bool tp_draft = draft && tp_drafter_ok(pack);
+    const Geometry rg = make_rank_geo(g, tp_draft);
     const uint64_t reserve = tp_main_reserve(ask.req);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
 
@@ -603,7 +628,29 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
             w_card[1] += hb;
         }
     }
-    if (draft) w_card[0] += drafter_card_bytes(pack);
+    if (draft) {
+        if (tp_draft) {
+            for (const auto& [name, t] : pack.tensors) {
+                if (!name.starts_with("dflash.")) continue;
+                const uint64_t b = core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+                if (name.starts_with("dflash.blk.")) {
+                    if (name.find("conv.weight") != std::string::npos || t.type == kTypeBF16 || t.bytes <= 4) {
+                        w_card[0] += b;
+                        w_card[1] += b;
+                    } else {
+                        const uint64_t hb = core::cuda_malloc_bytes(t.bytes / 2);
+                        w_card[0] += hb;
+                        w_card[1] += hb;
+                    }
+                } else {
+                    w_card[0] += b;
+                    if (name == "dflash.hidden_norm.weight") w_card[1] += b;
+                }
+            }
+        } else {
+            w_card[0] += drafter_card_bytes(pack);
+        }
+    }
     const uint64_t rope_b = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
                             core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     w_card[0] += rope_b;
@@ -623,7 +670,7 @@ void plan_tp_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want,
         c.weights = w_card[r];
         c.reserve = reserve + (r == 1 ? vision_room(pack, ask.req.vision, false) : 0);
         const int vrows = verify_rows(pack, ask.req, false);
-        c.workspace = tp_card_scratch_bytes(rg, g, n_sess, r == 0, draft, pack.has_stq, vr1, vrows) + kTpCardSlack;
+        c.workspace = tp_card_scratch_bytes(rg, g, n_sess, r == 0, draft, pack.has_stq, vr1, vrows, tp_draft) + kTpCardSlack;
         const core::KvFloorShape shape = kv_floor_shape(rank_pack, kv, want, n_sess, draft, vrows, gran, 0, g.n_layers, r == 0);
         c.kv_full = shape.plan.conv(want) + (r == 0 ? kSessionOwn : 0);
         for (int l = 0; l < g.n_layers; ++l)

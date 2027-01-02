@@ -451,6 +451,7 @@ bool Session::tp_window(int rows, int head, float* logits, uint64_t shape, bool 
         std::string rerr;
         tp_graphs_.clear();
         tp.batch.clear();
+        drop_draft_graphs();
         if (!tp_sync_recover(tp.sync, 5000, rerr)) {
             err = rerr;
             return false;

@@ -107,6 +107,12 @@ struct F8Values {   // E4M3 codes [rows][K] times a scale per row
         return v * row_scales[i / K];
     }
 };
+struct Bf16Values {   // BF16 [rows][K]
+    const uint16_t* data;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
+        return __uint_as_float((uint32_t) data[i] << 16);
+    }
+};
 template <class V>
 __global__ void amax_kernel(V val, int64_t n, int64_t K, unsigned* __restrict__ amax) {
     float m = 0.0f;
@@ -219,6 +225,14 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_bf16(const uint16_t* data, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K)) {
+        basalt::log::error("basalt", "nvfp4p::from_bf16: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    round_planes(Bf16Values{data}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels::nvfp4p

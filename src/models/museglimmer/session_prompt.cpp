@@ -97,7 +97,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 else if (m_.tp()) tp_prompt(r.tokens + t0, nullptr, n, at, pics);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
                 staged = next > 0;
-                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged, sh_->tp.get());
                 else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
                 drain_split_prompt_error(e.what());
@@ -527,7 +527,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else if (m_.tp()) tp_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
+            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_, false, sh_->tp.get());
         } catch (const std::exception& e) {
             drain_split_prompt_error(e.what());
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

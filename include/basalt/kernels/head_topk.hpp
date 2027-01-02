@@ -12,7 +12,7 @@
 
 namespace basalt::kernels::head_topk {
 
-constexpr int kHidden = 2048, kHiddenQ80 = 2560, kTop = 16;
+constexpr int kHidden = 2048, kHiddenQ80 = 2560, kHiddenMg = 6656, kTop = 16;
 
 /// The device scratch of calls of up to `max_columns` columns over `rows` head rows.
 size_t scratch_bytes(int64_t rows, int max_columns);
@@ -56,5 +56,14 @@ void screen_pack_q80p(const uint8_t* q80p_weights, const int32_t* row_ids, int64
 void run_screened_q80p(const uint16_t* x, int columns, int block, int per, const void* screen,
                        const uint8_t* q80p_weights, const int32_t* row_ids, int64_t rows, float* out, int stride,
                        void* scratch, void* stream);
+
+/// 1-bit sign screen + exact NVFP4 rescore for Muse-Glimmer (hidden = kHiddenMg = 6656), single-GPU or TP=2 P2P.
+size_t nvfp4_screen_bytes(int64_t rows, int hidden);
+size_t nvfp4_screen_scratch_bytes(int64_t rows, int max_columns, int hidden);
+void nvfp4_screen_pack(const uint8_t* h0_w, int64_t vr0, const uint8_t* h1_w, int64_t vr1, const float* h_scale,
+                       int64_t n_vocab, int hidden, void* screen, void* stream);
+void run_screened_nvfp4(const uint16_t* x, int columns, int hidden, const void* screen,
+                        const uint8_t* h0_w, int64_t vr0, const uint8_t* h1_w, int64_t vr1,
+                        const float* h_scale, int64_t n_vocab, float* out, int stride, void* scratch, void* stream);
 
 }  // namespace basalt::kernels::head_topk
